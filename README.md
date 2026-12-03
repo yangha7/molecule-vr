@@ -94,7 +94,7 @@ A second molecule can be loaded and moved against the first, one molecule in eac
 2. The menu row "1 left" names molecule 1 and "2 right" names molecule 2; the newest molecule starts as molecule 2. With "1 + 2" (chosen automatically when a second molecule is added), the left grip moves molecule 1 and the right grip moves molecule 2, wherever the rays point. A held molecule follows the hand and turns as the hand turns, about its own centre. "together" gives the grips back to moving the whole scene.
 3. While either molecule moves, the page checks every heavy atom of molecule 2 against molecule 1 and draws:
    - **polar contacts** (green dashes): an N or O of one molecule within 3.5 Å of an N or O of the other, the candidates for hydrogen bonds and salt bridges. Distance only, without PyMOL's angle test.
-   - **clashes** (red rods, drawn through everything): two atoms whose van der Waals spheres overlap by 0.6 Å or more (UCSF Chimera's cutoff), or by 1.0 Å or more for an N/O pair.
+   - **clashes**: two atoms whose van der Waals spheres overlap by 0.6 Å or more (UCSF Chimera's cutoff), or by 1.0 Å or more for an N/O pair. Both atoms turn red in every representation they are drawn in (a cartoon turns red where its residue's Cα clashes), over their scheme and paint, and a thin red rod drawn through everything joins them. They take their colour back as soon as they are clear.
 
    The readout, for example `6 polar contacts · no clashes · RMSD 0.00 Å`, floats above molecule 2 and is shown in the menu and the side panel. Waters, hydrogens and metal ions are not checked.
 4. "start pose" puts both molecules back where they were placed. Each release of a grip is one undo step.
@@ -139,7 +139,7 @@ The pair is drawn with its polar hydrogens and three dashed hydrogen bonds: N1�
 **Measurement**
 - Distance (two atoms, in Å), angle (three atoms, in degrees) and dihedral (four atoms, in degrees, International Union of Pure and Applied Chemistry sign convention).
 - Values agree with PyMOL's `get_distance`, `get_angle` and `get_dihedral` to within 0.002 in the test suite.
-- A measurement between atoms of two molecules follows them and updates its value while either is moved.
+- Measurements follow their atoms when a molecule is moved: a distance, angle or dihedral that spans two molecules updates its value and its label every frame while either is held.
 - While a measuring tool is active, the atom under the controller's ray is highlighted before it is picked. Only atoms of residues that are drawn can be picked; a residue shown only as cartoon offers its Cα.
 
 **Undo and redo**
@@ -222,7 +222,7 @@ python -m pytest -q
 Expected output, with a run time of about 2.5 min on the development machine:
 
 ```
-101 passed in 141.50s (0:02:21)
+103 passed in 149.33s (0:02:29)
 ```
 
 The tests use pymol-open-source itself, without mocks, and drive the page in headless Chromium through Playwright. VR input is exercised in two ways: by calling the page's controller handlers directly, and, in `tests/test_static_site.py`, through Meta's Immersive Web Emulation Runtime, which presents an emulated Quest 3 to the page. That test downloads the emulator from esm.sh and therefore needs network access.

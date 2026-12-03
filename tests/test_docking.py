@@ -313,3 +313,155 @@ def test_docking_in_the_static_build(docking_site):
         assert page.is_hidden("#dock-section")
         assert errors == []
         browser.close()
+
+
+# --- measurements and clash colours while a molecule is held ---
+
+
+def _angle(a, b, c):
+    u = [x - y for x, y in zip(a, b)]
+    v = [x - y for x, y in zip(c, b)]
+    cos = sum(p * q for p, q in zip(u, v)) / (math.hypot(*u) * math.hypot(*v))
+    return math.degrees(math.acos(max(-1.0, min(1.0, cos))))
+
+
+def _dihedral(a, b, c, d):
+    def sub(p, q):
+        return [x - y for x, y in zip(p, q)]
+
+    def cross(p, q):
+        return [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
+
+    def dot(p, q):
+        return sum(x * y for x, y in zip(p, q))
+
+    b1, b2, b3 = sub(b, a), sub(c, b), sub(d, c)
+    n1, n2 = cross(b1, b2), cross(b2, b3)
+    return math.degrees(math.atan2(math.hypot(*b2) * dot(b1, n2), dot(n1, n2)))
+
+
+def _atom(atoms, obj, name, resi=None):
+    return next(
+        a for a in atoms if a["object"] == obj and a["name"] == name and (resi is None or a["resi"] == resi)
+    )
+
+
+def test_measurements_update_while_a_molecule_is_held(live_server):
+    with sync_playwright() as p:
+        browser, page, errors = _open(p, live_server)
+        _load_pair(page, live_server, "3ptb_trypsin", "3ptb_benzamidine")
+        page.click("#dock-crystal")
+        atoms = page.evaluate("async () => (await (await fetch('/api/atoms')).json()).atoms")
+        cg = _atom(atoms, "mol", "CG", "189")
+        od1 = _atom(atoms, "mol", "OD1", "189")
+        n1 = _atom(atoms, "3ptb_benzamidine", "N1")
+        c = _atom(atoms, "3ptb_benzamidine", "C")
+
+        def pick(*picked):
+            for atom in picked:
+                position = page.evaluate(f"() => {D}.atomPosition('{atom['object']}', {atom['index']})")
+                page.evaluate(f"() => {D}.pickLocalPoint(...{position})")
+
+        # one of each kind, every one spanning trypsin and benzamidine
+        for tool, picked in (("distance", (od1, n1)), ("angle", (od1, n1, c)), ("dihedral", (cg, od1, n1, c))):
+            page.evaluate(f"() => {D}.setTool('{tool}')")
+            pick(*picked)
+        kinds = [(od1, n1), (od1, n1, c), (cg, od1, n1, c)]
+
+        def expected():
+            pos = {
+                (a["object"], a["index"]): page.evaluate(f"() => {D}.atomPosition('{a['object']}', {a['index']})")
+                for a in (cg, od1, n1, c)
+            }
+            at = lambda a: pos[(a["object"], a["index"])]  # noqa: E731
+            return [
+                math.dist(at(od1), at(n1)),
+                _angle(at(od1), at(n1), at(c)),
+                _dihedral(at(cg), at(od1), at(n1), at(c)),
+            ]
+
+        # hold benzamidine in the right hand and move it in small steps
+        page.evaluate(f"() => {D}.setControllerHand(1, 'right')")
+        page.evaluate(
+            f"() => {{ const c = {D}.controllers[1]; c.position.set(0.3, 1, -0.3); c.updateMatrix(); c.updateMatrixWorld(true); }}"
+        )
+        page.evaluate(f"() => {D}.onGrabStart(1)")
+        seen = []
+        for step in range(1, 6):
+            page.evaluate(
+                f"""() => {{
+                    const three = window.__three_for_tests__;
+                    const c = {D}.controllers[1];
+                    c.position.set(0.3 + {0.004 * step}, 1 + {0.002 * step}, -0.3);
+                    c.quaternion.setFromAxisAngle(new three.Vector3(1, 0, 0), {math.radians(6 * step)});
+                    c.updateMatrix();
+                    c.updateMatrixWorld(true);
+                }}"""
+            )
+            page.evaluate(f"() => {D}.frame()")
+            measured = page.evaluate(f"() => {D}.measurements")
+            for m, value in zip(measured, expected()):
+                assert m["value"] == pytest.approx(value, abs=1e-4)
+                # the label in the scene shows the new value, not the old one
+                assert m["label"] == m["text"]
+            assert measured[0]["text"] == f"{expected()[0]:.2f} Å"
+            assert measured[1]["text"] == f"{expected()[1]:.1f}°"
+            seen.append([m["value"] for m in measured])
+        page.evaluate(f"() => {D}.onGrabEnd(1)")
+        # every step changed every value
+        for before, after in zip(seen, seen[1:]):
+            assert all(abs(x - y) > 1e-3 for x, y in zip(before, after))
+        assert errors == []
+        browser.close()
+
+
+def test_clashing_atoms_turn_red_and_recover(live_server):
+    red = "#ff2a2a"
+    ben = "3ptb_benzamidine|A|1"
+    asp = "mol|A|189"
+    with sync_playwright() as p:
+        browser, page, errors = _open(p, live_server)
+        _load_pair(page, live_server, "3ptb_trypsin", "3ptb_benzamidine")
+        atoms = page.evaluate("async () => (await (await fetch('/api/atoms')).json()).atoms")
+        cg = _atom(atoms, "mol", "CG", "189")
+        # Asp189 as sticks too, so its atoms are drawn
+        position = page.evaluate(f"() => {D}.atomPosition('mol', {cg['index']})")
+        page.evaluate(f"() => {D}.selectLocalPoint(...{position})")
+        page.evaluate(f"() => {D}.showRep('sticks')")
+        page.evaluate(f"() => {D}.clearSelection()")
+        _wait_idle(page)
+        page.click("#dock-crystal")
+        assert page.evaluate(f"() => {D}.clashAtoms") == []
+        colors = lambda key: page.evaluate(f"() => {D}.residueColors('sticks', '{key}')")  # noqa: E731
+        ben_colors, asp_colors = colors(ben), colors(asp)
+        assert red not in ben_colors and red not in asp_colors
+
+        # benzamidine pushed onto Asp189: the atoms that clash turn red, on both sides
+        center = page.evaluate(f"() => {D}.objectCenter('3ptb_benzamidine')")
+        page.evaluate(f"() => {D}.moveObject('3ptb_benzamidine', {[t - c for t, c in zip(position, center)]})")
+        page.evaluate(f"() => {D}.frame()")
+        clashing = page.evaluate(f"() => {D}.clashAtoms")
+        assert any("BEN1" in a for a in clashing) and any("ASP189" in a for a in clashing)
+        assert red in colors(ben) and red in colors(asp)
+        # only those atoms: the rest of Asp189 keeps its colours
+        assert set(colors(asp)) - {red}
+
+        # red stays over a paint, and the paint is what comes back
+        page.evaluate(f"() => {D}.paint('#3366ff')")
+        assert red in colors(ben)
+        page.evaluate(f"() => {D}.paint(null)")
+
+        # moved clear again: the colours are exactly what they were
+        page.evaluate(f"() => {D}.crystalPose()")
+        page.evaluate(f"() => {D}.frame()")
+        assert page.evaluate(f"() => {D}.clashAtoms") == []
+        assert sorted(colors(ben)) == sorted(ben_colors)
+        assert sorted(colors(asp)) == sorted(asp_colors)
+
+        # contacts off: no red either
+        page.evaluate(f"() => {D}.moveObject('3ptb_benzamidine', {[t - c for t, c in zip(position, center)]})")
+        page.evaluate(f"() => {D}.setDockContacts(false)")
+        page.evaluate(f"() => {D}.frame()")
+        assert red not in colors(ben)
+        assert errors == []
+        browser.close()

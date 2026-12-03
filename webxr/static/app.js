@@ -355,16 +355,16 @@ function nearestAtomInModel(point) {
   return best;
 }
 
-// Returns a function (x, y, z, nx, ny, nz) -> residue ordinal for a
-// triangle of `object` with that centroid and unit normal, in its file frame.
-function residueAssigner(rep, object) {
+// Returns a function (x, y, z, nx, ny, nz) -> the atom (or null) a
+// triangle of `object` with that centroid and unit normal belongs to, in
+// its file frame. The triangle's residue is that atom's.
+function atomAssigner(rep, object) {
   const grids = getAtomGrids(object);
-  const ordinalOf = (atom) => (atom ? residueByKey.get(residueKey(atom)).ordinal : -1);
   if (rep === "cartoon" || rep === "ribbon") {
-    return (x, y, z) => ordinalOf(nearestAtom(grids.backbone, x, y, z));
+    return (x, y, z) => nearestAtom(grids.backbone, x, y, z);
   }
   if (rep !== "spheres") {
-    return (x, y, z) => ordinalOf(nearestAtom(grids.all, x, y, z));
+    return (x, y, z) => nearestAtom(grids.all, x, y, z);
   }
   // Space-filling spheres overlap, so "nearest atom centre" would hand the
   // part of one atom's sphere that lies inside its neighbour to the
@@ -386,7 +386,7 @@ function residueAssigner(rep, object) {
         bestCost = cost;
       }
     });
-    return ordinalOf(best || nearestAtom(grids.all, x, y, z));
+    return best || nearestAtom(grids.all, x, y, z);
   };
 }
 
@@ -433,7 +433,8 @@ function smoothLayer(root) {
 function buildLayerParts(root, rep, hydrogens, object) {
   // A hydrogen sits within about 1 A of the atom it is bonded to, so
   // "nearest atom" finds its residue whatever the representation.
-  const assign = residueAssigner(hydrogens ? "hydrogens" : rep, object);
+  const assign = atomAssigner(hydrogens ? "hydrogens" : rep, object);
+  const ordinalOf = (atom) => (atom ? residueByKey.get(residueKey(atom)).ordinal : -1);
   const parts = [];
   const vertex = new THREE.Vector3();
   root.updateMatrixWorld(true); // not yet in the scene, so "world" is the atom frame
@@ -456,7 +457,8 @@ function buildLayerParts(root, rep, hydrogens, object) {
       for (let i = 0; i < source.length; i++) source[i] = i;
     }
     const triangleCount = Math.floor(source.length / 3);
-    const owner = new Int32Array(triangleCount);
+    const owner = new Int32Array(triangleCount); // residue ordinal of each triangle
+    const ownerAtom = new Int32Array(triangleCount); // and its atom (sceneIndex)
     for (let t = 0; t < triangleCount; t++) {
       const a = 3 * source[3 * t];
       const b = 3 * source[3 * t + 1];
@@ -474,7 +476,7 @@ function buildLayerParts(root, rep, hydrogens, object) {
       nx /= length;
       ny /= length;
       nz /= length;
-      owner[t] = assign(
+      const atom = assign(
         (coords[a] + coords[b] + coords[c]) / 3,
         (coords[a + 1] + coords[b + 1] + coords[c + 1]) / 3,
         (coords[a + 2] + coords[b + 2] + coords[c + 2]) / 3,
@@ -482,6 +484,8 @@ function buildLayerParts(root, rep, hydrogens, object) {
         ny,
         nz,
       );
+      owner[t] = ordinalOf(atom);
+      ownerAtom[t] = atom ? atom.sceneIndex : -1;
     }
     // One reusable index buffer per mesh, rewritten in place and trimmed
     // with drawRange, so toggling visibility never allocates GPU buffers.
@@ -491,10 +495,14 @@ function buildLayerParts(root, rep, hydrogens, object) {
     // across a residue boundary goes to whichever triangle claims it
     // first), and the colours PyMOL gave it, to paint over and restore.
     const vertexOwner = new Int32Array(position.count).fill(-1);
+    const vertexAtom = new Int32Array(position.count).fill(-1); // the same, by atom
     for (let t = 0; t < triangleCount; t++) {
       for (let k = 0; k < 3; k++) {
         const v = source[3 * t + k];
-        if (vertexOwner[v] < 0) vertexOwner[v] = owner[t];
+        if (vertexOwner[v] < 0) {
+          vertexOwner[v] = owner[t];
+          vertexAtom[v] = ownerAtom[t];
+        }
       }
     }
     const color = geometry.attributes.color;
@@ -504,6 +512,8 @@ function buildLayerParts(root, rep, hydrogens, object) {
       owner,
       index,
       vertexOwner,
+      vertexAtom,
+      verticesByAtom: null, // sceneIndex -> vertex indices, built when first needed
       baseColors: color ? color.array.slice() : null,
       painted: false,
       ghosts: [], // see-through copies of the mesh, one per opacity level in use
@@ -538,18 +548,83 @@ function makeGhost(part, level) {
 }
 
 function paintPart(part, colorByOrdinal) {
-  if (!part.baseColors || (!colorByOrdinal && !part.painted)) return;
+  if (!part.baseColors) return;
+  if (colorByOrdinal || part.painted) {
+    const attribute = part.object.geometry.attributes.color;
+    attribute.array.set(part.baseColors);
+    if (colorByOrdinal) {
+      for (let v = 0; v < part.vertexOwner.length; v++) {
+        const color = colorByOrdinal[part.vertexOwner[v]];
+        // glTF vertex colours are linear, as are THREE.Color's components
+        if (color) attribute.setXYZ(v, color.r, color.g, color.b);
+      }
+    }
+    attribute.needsUpdate = true;
+    part.painted = Boolean(colorByOrdinal);
+  }
+  // clashing atoms stay red over any scheme or paint
+  colorClashAtoms(part, clashAtomIds, true);
+}
+
+// --- clashing atoms drawn red ---
+//
+// The atoms in a clash between molecules 1 and 2 (see "docking") are
+// coloured red in every representation they are drawn in, over their scheme
+// and paint, and get their colour back as soon as they are clear. Only the
+// vertices of atoms that changed are rewritten, so this can follow a
+// molecule being moved, frame by frame.
+
+const CLASH_ATOM_COLOR = new THREE.Color(0xff2a2a);
+let clashAtomIds = new Set(); // sceneIndex of every atom in a clash
+
+function verticesOfAtom(part, id) {
+  if (!part.verticesByAtom) {
+    part.verticesByAtom = new Map();
+    part.vertexAtom.forEach((atomId, v) => {
+      if (atomId < 0) return;
+      if (!part.verticesByAtom.has(atomId)) part.verticesByAtom.set(atomId, []);
+      part.verticesByAtom.get(atomId).push(v);
+    });
+  }
+  return part.verticesByAtom.get(id) || [];
+}
+
+// Colour the vertices of atoms `ids` red, or (red false) give them back the
+// colour they have without the clash: their residue's paint, or PyMOL's.
+function colorClashAtoms(part, ids, red) {
+  if (!part.baseColors || ids.size === 0) return;
   const attribute = part.object.geometry.attributes.color;
-  attribute.array.set(part.baseColors);
-  if (colorByOrdinal) {
-    for (let v = 0; v < part.vertexOwner.length; v++) {
-      const color = colorByOrdinal[part.vertexOwner[v]];
-      // glTF vertex colours are linear, as are THREE.Color's components
-      if (color) attribute.setXYZ(v, color.r, color.g, color.b);
+  for (const id of ids) {
+    for (const v of verticesOfAtom(part, id)) {
+      if (red) {
+        attribute.setXYZ(v, CLASH_ATOM_COLOR.r, CLASH_ATOM_COLOR.g, CLASH_ATOM_COLOR.b);
+        continue;
+      }
+      const paint = residueColor.get(allResidues[part.vertexOwner[v]]?.key);
+      if (paint) {
+        attribute.setXYZ(v, paint.r, paint.g, paint.b);
+      } else {
+        // PyMOL's colour, copied as stored (RGB or RGBA, float or normalised integers)
+        const size = attribute.itemSize;
+        for (let i = 0; i < size; i++) attribute.array[v * size + i] = part.baseColors[v * size + i];
+      }
     }
   }
   attribute.needsUpdate = true;
-  part.painted = Boolean(colorByOrdinal);
+}
+
+function setClashAtoms(ids) {
+  const cleared = new Set(Array.from(clashAtomIds).filter((id) => !ids.has(id)));
+  const added = new Set(Array.from(ids).filter((id) => !clashAtomIds.has(id)));
+  if (cleared.size === 0 && added.size === 0) return;
+  clashAtomIds = ids;
+  for (const layer of layers.values()) {
+    if (layer.state !== "ready") continue;
+    for (const part of layer.parts) {
+      colorClashAtoms(part, cleared, false);
+      colorClashAtoms(part, added, true);
+    }
+  }
 }
 
 // Redraw one layer from the current state: which residues it draws (shown
@@ -1740,7 +1815,7 @@ const METAL_ELEMENTS = new Set([
 ]);
 const DOCK_POLAR_COLOR = 0x4dff88;
 const CLASH_COLOR = 0xff3344;
-const CLASH_RADIUS = 0.12; // Angstroms
+const CLASH_RADIUS = 0.06; // Angstroms: thin, the clashing atoms themselves turn red
 const DOCK_CAPACITY = 4096; // instances of each kind drawn at most
 const DOCK_LABEL_WIDTH = 640; // pixels: the readout is longer than a measurement
 
@@ -1932,6 +2007,7 @@ function updateDocking(time) {
     updateMeasurementPositions();
     dockReport = dockContacts ? analyzeDocking() : null;
     drawDocking(dockReport);
+    setClashAtoms(new Set((dockReport?.clashes ?? []).flatMap((clash) => [clash.a.sceneIndex, clash.b.sceneIndex])));
     dockHud.textContent = validPair() ? dockText(dockReport) || "contacts off" : "";
   }
   // The menu board is a large texture: redrawn for the readout ten times a
@@ -2114,6 +2190,10 @@ function setSceneAtoms(atoms, objects) {
   );
   const objectsChanged = JSON.stringify(objects) !== JSON.stringify(sceneObjects);
   sceneAtoms = atoms;
+  sceneAtoms.forEach((atom, i) => {
+    atom.sceneIndex = i;
+  });
+  clashAtomIds = new Set(); // the layers that showed them are being replaced
   atomGrids = new Map();
   dockAtomCache = new Map();
   buildResidues();
@@ -3653,6 +3733,7 @@ window.vrPymolDebug = {
       kind: m.kind,
       value: m.value,
       text: m.text,
+      label: m.label.userData.text, // what the label in the scene says
       atoms: m.atoms.map(describeAtom),
     }));
   },
@@ -3737,6 +3818,9 @@ window.vrPymolDebug = {
   },
   get objectGrabs() {
     return Array.from(objectGrabs, ([controller, grab]) => [controllers.indexOf(controller), grab.name]);
+  },
+  get clashAtoms() {
+    return Array.from(clashAtomIds, (id) => describeAtom(sceneAtoms[id])).sort();
   },
   get dock() {
     updateDocking(performance.now());
