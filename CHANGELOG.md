@@ -14,6 +14,7 @@ Version numbers follow [Semantic Versioning](https://semver.org). While the majo
 - A link can open a scene: `?molecule=3ptb_trypsin&add=3ptb_benzamidine`.
 
 ### Changed
+- The static bake runs each molecule in a fresh process (a VTK/OpenGL context leak made exports stall after about 300 in one process); `--keep` adds molecules to an existing build.
 - Each object is drawn from its own layers, so selection markers and hydrogen bonds ride with their molecule, and distances, angles and dihedrals between two molecules follow both and update their labels while a molecule is moved.
 - The server keeps added objects in their file's coordinates; the page places them side by side.
 - Hydrogen bonds from PyMOL are shown within each molecule only.

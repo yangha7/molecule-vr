@@ -15,10 +15,12 @@ distance itself are plain Euclidean math on the same real PyMOL atom
 coordinates `/api/pick` and `/api/distance` use.
 
 Usage:
-    python -m webxr.bake_static [out_dir]     # default: _site/
+    python -m webxr.bake_static [out_dir]              # everything; default out_dir: _site/
+    python -m webxr.bake_static --keep _site 101d_dna  # add or redo some molecules, keep the rest
 """
 
 import json
+import multiprocessing
 import os
 import shutil
 import sys
@@ -47,65 +49,67 @@ def _slug(rep):
     return rep.replace("+", "-")
 
 
-def bake(out_dir, molecules=MOLECULES, reps=REPS, colors=COLORS):
-    if os.path.exists(out_dir):
-        shutil.rmtree(out_dir)
-    shutil.copytree(server.STATIC_DIR, out_dir)
-    index_path = os.path.join(out_dir, "index.html")
-    with open(index_path) as f:
-        html = f.read()
-    marker = '<meta name="vrpymol-static-manifest" content="./baked/manifest.json" />'
-    html = html.replace("</head>", f"  {marker}\n</head>", 1)
-    with open(index_path, "w") as f:
-        f.write(html)
-    baked_dir = os.path.join(out_dir, "baked")
-    os.makedirs(os.path.join(baked_dir, "atoms"))
-    os.makedirs(os.path.join(baked_dir, "hbonds"))
-    os.makedirs(os.path.join(baked_dir, "hydrogens"))
-    # Pages runs Jekyll by default, which skips some paths; nothing here needs it.
-    open(os.path.join(out_dir, ".nojekyll"), "w").close()
+def _bake_molecule(molecule, baked_dir, reps, colors):
+    """Every layer and table of one molecule, written into `baked_dir`.
 
-    files = {}
-    total = len(molecules) * len(reps) * len(colors)
-    done = 0
-    for molecule in molecules:
-        for rep in reps:
-            for color in colors:
-                start = time.time()
-                server.rebuild_scene(molecule, rep, color=color)
-                name = f"{molecule}__{_slug(rep)}__{color}.glb"
-                done += 1
-                if not has_geometry(server.GLTF_PATH):
-                    # Left out of the manifest; the frontend reports it.
-                    print(f"[{done}/{total}] {name} -- empty, skipped", flush=True)
-                    continue
-                pack_glb(server.GLTF_PATH, os.path.join(baked_dir, name))
-                files[f"{molecule}|{rep}|{color}"] = f"baked/{name}"
-                print(f"[{done}/{total}] {name} ({time.time() - start:.1f}s)", flush=True)
-
-        # The polar hydrogens PyMOL added, as overlay layers for the
-        # representations that draw atoms.
-        for rep in reps:
-            if rep not in server.HYDROGEN_REPS:
+    Runs in a process of its own (see `bake`): VTK opens an offscreen
+    OpenGL window for every export and macOS does not fully release them,
+    so after about 300 exports in one process each new window waits about
+    45 s in the GPU driver before it opens.
+    """
+    for rep in reps:
+        for color in colors:
+            start = time.time()
+            server.rebuild_scene(molecule, rep, color=color)
+            name = f"{molecule}__{_slug(rep)}__{color}.glb"
+            if not has_geometry(server.GLTF_PATH):
+                # Left out of the manifest; the frontend reports it.
+                print(f"{name} -- empty, skipped", flush=True)
                 continue
-            for color in colors:
-                server.rebuild_scene(molecule, rep, color=color, hydrogens_only=True)
-                if not has_geometry(server.GLTF_PATH):
-                    continue  # no N-H or O-H in this molecule
-                name = f"{molecule}__{_slug(rep)}__{color}__H.glb"
-                pack_glb(server.GLTF_PATH, os.path.join(baked_dir, name))
-                files[f"{molecule}|{rep}|{color}|H"] = f"baked/{name}"
-        print(f"{molecule}: hydrogen layers done", flush=True)
+            pack_glb(server.GLTF_PATH, os.path.join(baked_dir, name))
+            print(f"{name} ({time.time() - start:.1f}s)", flush=True)
 
-        atoms = server.atom_table(server._get_session())
-        with open(os.path.join(baked_dir, "atoms", f"{molecule}.json"), "w") as f:
-            json.dump(atoms, f, separators=(",", ":"))
-        with open(os.path.join(baked_dir, "hydrogens", f"{molecule}.json"), "w") as f:
-            json.dump(server.hydrogen_table(server._get_session()), f, separators=(",", ":"))
-        with open(os.path.join(baked_dir, "hbonds", f"{molecule}.json"), "w") as f:
-            json.dump(server.hbond_pairs(server._get_session()), f, separators=(",", ":"))
+    # The polar hydrogens PyMOL added, as overlay layers for the
+    # representations that draw atoms.
+    for rep in reps:
+        if rep not in server.HYDROGEN_REPS:
+            continue
+        for color in colors:
+            server.rebuild_scene(molecule, rep, color=color, hydrogens_only=True)
+            if not has_geometry(server.GLTF_PATH):
+                continue  # no N-H or O-H in this molecule
+            pack_glb(server.GLTF_PATH, os.path.join(baked_dir, f"{molecule}__{_slug(rep)}__{color}__H.glb"))
+    print(f"{molecule}: hydrogen layers done", flush=True)
 
-    manifest = {
+    session = server._get_session()
+    for folder, rows in (
+        ("atoms", server.atom_table(session)),
+        ("hydrogens", server.hydrogen_table(session)),
+        ("hbonds", server.hbond_pairs(session)),
+    ):
+        with open(os.path.join(baked_dir, folder, f"{molecule}.json"), "w") as f:
+            json.dump(rows, f, separators=(",", ":"))
+
+
+def _manifest(baked_dir, reps, colors):
+    """The manifest for whatever has been baked into `baked_dir`: every
+    molecule with an atom table, and every layer file there."""
+    molecules = sorted(
+        (name[: -len(".json")] for name in os.listdir(os.path.join(baked_dir, "atoms"))),
+        key=lambda m: (MOLECULES.index(m) if m in MOLECULES else len(MOLECULES), m),
+    )
+    rep_of_slug = {_slug(rep): rep for rep in reps}
+    files = {}
+    for name in sorted(os.listdir(baked_dir)):
+        if not name.endswith(".glb"):
+            continue
+        parts = name[: -len(".glb")].split("__")
+        molecule, slug, color = parts[:3]
+        if molecule not in molecules or slug not in rep_of_slug or color not in colors:
+            continue
+        hydrogens = len(parts) == 4 and parts[3] == "H"
+        files[f"{molecule}|{rep_of_slug[slug]}|{color}{'|H' if hydrogens else ''}"] = f"baked/{name}"
+    return {
         "molecules": molecules,
         "reps": reps,
         "colors": colors,
@@ -114,10 +118,46 @@ def bake(out_dir, molecules=MOLECULES, reps=REPS, colors=COLORS):
         "hbonds": {m: f"baked/hbonds/{m}.json" for m in molecules},
         "hydrogens": {m: f"baked/hydrogens/{m}.json" for m in molecules},
     }
+
+
+def bake(out_dir, molecules=MOLECULES, reps=REPS, colors=COLORS, keep=False):
+    """Bake `molecules` into `out_dir`. With `keep`, molecules already baked
+    there stay (the page itself is copied afresh), so a bake can be
+    completed or extended without redoing everything."""
+    if os.path.exists(out_dir) and not keep:
+        shutil.rmtree(out_dir)
+    shutil.copytree(server.STATIC_DIR, out_dir, dirs_exist_ok=True)
+    index_path = os.path.join(out_dir, "index.html")
+    with open(index_path) as f:
+        html = f.read()
+    marker = '<meta name="vrpymol-static-manifest" content="./baked/manifest.json" />'
+    html = html.replace("</head>", f"  {marker}\n</head>", 1)
+    with open(index_path, "w") as f:
+        f.write(html)
+    baked_dir = os.path.join(out_dir, "baked")
+    for folder in ("atoms", "hbonds", "hydrogens"):
+        os.makedirs(os.path.join(baked_dir, folder), exist_ok=True)
+    # Pages runs Jekyll by default, which skips some paths; nothing here needs it.
+    open(os.path.join(out_dir, ".nojekyll"), "w").close()
+
+    # One fresh process per molecule ("spawn": a new interpreter, so a new
+    # set of OpenGL contexts), each running the export on its main thread as
+    # VTK on macOS requires.
+    context = multiprocessing.get_context("spawn")
+    for i, molecule in enumerate(molecules, 1):
+        print(f"[{i}/{len(molecules)}] {molecule}", flush=True)
+        with context.Pool(processes=1) as pool:
+            pool.apply(_bake_molecule, (molecule, baked_dir, reps, colors))
+
+    manifest = _manifest(baked_dir, reps, colors)
     with open(os.path.join(baked_dir, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=1)
     return manifest
 
 
 if __name__ == "__main__":
-    bake(sys.argv[1] if len(sys.argv) > 1 else DEFAULT_OUT)
+    args = sys.argv[1:]
+    keep = "--keep" in args
+    args = [a for a in args if a != "--keep"]
+    out = args[0] if args else DEFAULT_OUT
+    bake(out, molecules=args[1:] or MOLECULES, keep=keep)

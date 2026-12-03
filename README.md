@@ -204,12 +204,14 @@ The last four are the two halves of PDB entries 3PTB and 101D, waters removed, m
 
 ## Static build
 
-PyMOL cannot run in a browser, so the hosted build is produced ahead of time. `webxr/bake_static.py` exports every bundled molecule in seven representations (cartoon, sticks, ball and stick, spheres, lines, ribbon, surface) under the five coloring schemes, together with the hydrogen layers and the per-molecule tables. The current build is 390 `.glb` files and 640 MB.
+PyMOL cannot run in a browser, so the hosted build is produced ahead of time. `webxr/bake_static.py` exports every bundled molecule in seven representations (cartoon, sticks, ball and stick, spheres, lines, ribbon, surface) under the five coloring schemes, together with the hydrogen layers and the per-molecule tables. 
 
 ```bash
 python -m webxr.bake_static     # writes _site/
 ./webxr/publish_pages.sh        # replaces the gh-pages branch of the origin remote with _site/
 ```
+
+Each molecule is baked in a process of its own: VTK opens an offscreen OpenGL window for every export, and macOS does not fully release them, so in one long-running process each export began to stall for about 45 s after some 300 of them. `python -m webxr.bake_static --keep _site <molecule> ...` bakes some molecules into an existing build without redoing the rest. The current build is 12 molecules, 590 layer files and 800 MB.
 
 A bake followed by an upload has taken under 10 min on the development machine. The script replaces the `gh-pages` branch with a single commit each time, because the baked files are large and can be regenerated.
 
