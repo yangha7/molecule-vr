@@ -59,7 +59,7 @@ Every menu action applies to the **selected residues**, or to the **whole molecu
 | --- | --- |
 | Trigger, on the molecule | Use the active pointer tool: select the residue under the ray, or pick an atom for a measurement |
 | Trigger, on the menu | Press a button; press a residue letter, or hold and sweep for a range |
-| Grip | Grab the molecule: one hand moves and rotates, two hands scale and rotate. With two molecules and "1 + 2" chosen: the left grip moves molecule 1, the right grip molecule 2 (see [Docking](#docking)) |
+| Grip | Grab the molecule: one hand moves and rotates, two hands scale and rotate. With two molecules and "1 + 2" chosen: the right grip moves molecule 1, the left grip molecule 2 (see [Docking](#docking)) |
 | Thumbstick forward / back | Zoom in / out about the center of the molecule |
 | A (right hand) or X (left hand) | Show or hide the menu |
 | B (right hand) or Y (left hand) | Undo the last change |
@@ -81,7 +81,7 @@ The menu is a board that floats below the molecule in VR and is a pop-out panel 
 | groups | save, rename, delete; one button per saved group |
 | objects | `<` and `>` choose a molecule, "add" loads it beside what is loaded; one "remove" button per added molecule |
 | hands | (two or more molecules) together, 1 + 2, swap 1/2, contacts, start pose, crystal pose |
-| 1 left, 2 right | (two or more molecules) which molecule each hand moves; below them, the contact readout |
+| 1 right, 2 left | (two or more molecules) which molecule each hand moves; below them, the contact readout |
 | sequence | one bar per chain, which folds or unfolds its sequence and carries a "select" button for the whole chain; only the first chain starts unfolded |
 
 On desktop the side panel offers the same controls, and additionally the molecule, additional objects, state (frame), cartoon detail, stick radius, sphere scale, and background color. Dragging orbits; a click without dragging uses the pointer tool. Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z undo and redo.
@@ -91,7 +91,7 @@ On desktop the side panel offers the same controls, and additionally the molecul
 A second molecule can be loaded and moved against the first, one molecule in each hand. Neither has to be small: the two can be a protein and a ligand, or two macromolecules.
 
 1. Load the first molecule, then add the second (menu row "objects", or "additional objects" in the side panel). It is placed to the right of the first.
-2. The menu row "1 left" names molecule 1 and "2 right" names molecule 2; the newest molecule starts as molecule 2. With "1 + 2" (chosen automatically when a second molecule is added), the left grip moves molecule 1 and the right grip moves molecule 2, wherever the rays point. A held molecule follows the hand and turns as the hand turns, about its own centre. "together" gives the grips back to moving the whole scene.
+2. The menu row "1 right" names molecule 1 and "2 left" names molecule 2; the newest molecule starts as molecule 2. With "1 + 2" (chosen automatically when a second molecule is added), the right grip moves molecule 1 and the left grip moves molecule 2, wherever the rays point. A held molecule follows the hand and turns as the hand turns, about its own centre. "together" gives the grips back to moving the whole scene.
 3. While either molecule moves, the page checks every heavy atom of molecule 2 against molecule 1 and draws:
    - **polar contacts** (green dashes): an N or O of one molecule within 3.5 Å of an N or O of the other, the candidates for hydrogen bonds and salt bridges. Distance only, without PyMOL's angle test.
    - **clashes**: two atoms whose van der Waals spheres overlap by 0.6 Å or more (UCSF Chimera's cutoff), or by 1.0 Å or more for an N/O pair. Both atoms turn red in every representation they are drawn in (a cartoon turns red where its residue's Cα clashes), over their scheme and paint, and a thin red rod drawn through everything joins them. They take their colour back as soon as they are clear.

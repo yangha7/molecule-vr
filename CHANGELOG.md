@@ -5,7 +5,7 @@ Version numbers follow [Semantic Versioning](https://semver.org). While the majo
 ## [Unreleased]
 
 ### Added
-- Docking: a second molecule moves as a rigid body of its own. With "1 + 2", the left grip moves molecule 1 and the right grip molecule 2, each turning about its own centre. Polar contacts (N/O within 3.5 Å) and clashes (van der Waals overlap of 0.6 Å or more) between them are found and drawn live; for two halves of one PDB entry, the RMSD from the crystal pose is shown and "crystal pose" restores it.
+- Docking: a second molecule moves as a rigid body of its own. With "1 + 2", the right grip moves molecule 1 (the first molecule loaded, so the hand that held it before docking keeps it) and the left grip molecule 2, each turning about its own centre. Polar contacts (N/O within 3.5 Å) and clashes (van der Waals overlap of 0.6 Å or more) between them are found and drawn live; for two halves of one PDB entry, the RMSD from the crystal pose is shown and "crystal pose" restores it.
 - Atoms in a clash between molecules 1 and 2 turn red in every representation while they clash.
 - Menu rows to add and remove molecules inside the headset, choose molecules 1 and 2, and switch the grips between the whole scene and one molecule per hand. A docking section in the side panel, with Shift+drag and Shift+Alt+drag to move and turn a molecule on desktop.
 - Fixtures `3ptb_trypsin`, `3ptb_benzamidine`, `101d_dna` and `101d_netropsin`, made by `tools/split_complex.py`.

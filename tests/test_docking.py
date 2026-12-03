@@ -121,7 +121,7 @@ def test_each_hand_moves_its_own_molecule_and_undo_puts_it_back(live_server):
     with sync_playwright() as p:
         browser, page, errors = _open(p, live_server)
         _load_pair(page, live_server, "3ptb_trypsin", "3ptb_benzamidine")
-        page.evaluate(f"() => {{ {D}.setControllerHand(0, 'left'); {D}.setControllerHand(1, 'right'); }}")
+        page.evaluate(f"() => {{ {D}.setControllerHand(0, 'right'); {D}.setControllerHand(1, 'left'); }}")
 
         def place(index, position, turn_z_degrees=0):
             page.evaluate(
@@ -140,7 +140,7 @@ def test_each_hand_moves_its_own_molecule_and_undo_puts_it_back(live_server):
         center_start = page.evaluate(f"() => {D}.objectCenter('3ptb_benzamidine')")
         scale = page.evaluate(f"() => {D}.model.scale.x")  # metres per Angstrom
 
-        # right grip: benzamidine, wherever the ray points
+        # left grip (molecule 2): benzamidine, wherever the ray points
         place(1, (0.3, 1.0, -0.3))
         page.evaluate(f"() => {D}.onGrabStart(1)")
         assert page.evaluate(f"() => {D}.objectGrabs") == [[1, "3ptb_benzamidine"]]
@@ -162,7 +162,7 @@ def test_each_hand_moves_its_own_molecule_and_undo_puts_it_back(live_server):
         assert pose[0] == pytest.approx(0, abs=1e-6)  # x axis now points along y
         assert pose[1] == pytest.approx(1, abs=1e-6)
 
-        # left grip at the same time: trypsin, independently
+        # right grip (molecule 1) at the same time: trypsin, independently
         place(0, (-0.3, 1.0, -0.3))
         page.evaluate(f"() => {D}.onGrabStart(0)")
         place(0, (-0.3, 1.1, -0.3))
@@ -184,7 +184,7 @@ def test_each_hand_moves_its_own_molecule_and_undo_puts_it_back(live_server):
         assert page.evaluate(f"() => {D}.pose('mol')") == pytest.approx(protein_moved, abs=1e-4)
         assert page.evaluate(f"() => {D}.pose('3ptb_benzamidine')") != pytest.approx(ligand_start, abs=1e-4)
 
-        # swapping puts trypsin in the right hand
+        # swapping puts trypsin in the left hand
         page.evaluate(f"() => {D}.swapDockPair()")
         page.evaluate(f"() => {D}.onGrabStart(1)")
         assert page.evaluate(f"() => {D}.objectGrabs") == [[1, "mol"]]
@@ -380,8 +380,8 @@ def test_measurements_update_while_a_molecule_is_held(live_server):
                 _dihedral(at(cg), at(od1), at(n1), at(c)),
             ]
 
-        # hold benzamidine in the right hand and move it in small steps
-        page.evaluate(f"() => {D}.setControllerHand(1, 'right')")
+        # hold benzamidine in the left hand and move it in small steps
+        page.evaluate(f"() => {D}.setControllerHand(1, 'left')")
         page.evaluate(
             f"() => {{ const c = {D}.controllers[1]; c.position.set(0.3, 1, -0.3); c.updateMatrix(); c.updateMatrixWorld(true); }}"
         )

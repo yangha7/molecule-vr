@@ -1139,8 +1139,8 @@ function updateTwoHandGrab() {
 
 // --- one molecule per hand ---
 //
-// With two or more objects loaded, the menu names molecule 1 (left hand)
-// and molecule 2 (right hand), and in "one per hand" mode each grip moves
+// With two or more objects loaded, the menu names molecule 1 (right hand)
+// and molecule 2 (left hand), and in "one per hand" mode each grip moves
 // its own molecule as a rigid body. The molecule follows the hand's
 // movement and turns as the hand turns, but about the molecule's own
 // centre: turned about the controller, a molecule held at arm's length
@@ -1151,7 +1151,7 @@ function updateTwoHandGrab() {
 // once as before.
 
 let handMode = "together"; // "together": grips move the whole scene; "each": one molecule per hand
-let dockPair = [null, null]; // object names: molecule 1 (left hand), molecule 2 (right hand)
+let dockPair = [null, null]; // object names: molecule 1 (right hand), molecule 2 (left hand)
 const objectGrabs = new Map(); // controller -> {name, handStart, handTurn, startPosition, startQuaternion}
 
 // Which molecule a controller moves: by the hand it is in, or, where the
@@ -1163,7 +1163,7 @@ function handOfController(controller) {
 }
 
 function moleculeOfController(controller) {
-  const name = dockPair[handOfController(controller) === "left" ? 0 : 1];
+  const name = dockPair[handOfController(controller) === "right" ? 0 : 1];
   return name && objectRoots.has(name) ? name : null;
 }
 
@@ -2986,11 +2986,11 @@ function menuButtons() {
     170,
     (right - left - 2 * 70 - 14 + SEQ_BUTTON_GAP) / (2 * names.length) - SEQ_BUTTON_GAP,
   );
-  rowLabel("1 left", SEQ_ROW_PAIR);
+  rowLabel("1 right", SEQ_ROW_PAIR);
   x = place(left, SEQ_ROW_PAIR, pairWidth, names.map(
     (name) => ({ kind: "pairSet", slot: 0, name, label: objectLabel(name) }),
   ));
-  rowLabel("2 right", SEQ_ROW_PAIR, x + 14);
+  rowLabel("2 left", SEQ_ROW_PAIR, x + 14);
   place(x + 14 + 70, SEQ_ROW_PAIR, pairWidth, names.map(
     (name) => ({ kind: "pairSet", slot: 1, name, label: objectLabel(name) }),
   ));
@@ -3070,7 +3070,7 @@ function describeAction(action) {
     case "handMode":
       return action.mode === "together"
         ? "grip: grab and move everything together, two hands to scale"
-        : "grip: the left hand moves molecule 1, the right hand molecule 2";
+        : "grip: the right hand moves molecule 1, the left hand molecule 2";
     case "swapPair":
       return "swap molecules 1 and 2 between the hands";
     case "dockContacts":
@@ -3080,7 +3080,7 @@ function describeAction(action) {
     case "crystalPose":
       return "put molecule 2 where the PDB entry has it, relative to 1";
     case "pairSet":
-      return `make ${objectLabel(action.name)} molecule ${action.slot + 1} (${action.slot ? "right" : "left"} hand)`;
+      return `make ${objectLabel(action.name)} molecule ${action.slot + 1} (${action.slot ? "left" : "right"} hand)`;
     default:
       return "clear the selection";
   }
@@ -3251,7 +3251,7 @@ function drawSequence() {
     ctx.fillStyle = "#ffcc66";
     ctx.fillText("Hand tracking is not supported -- pick up the controllers to point, select and grab.", SEQ_PAD, 56);
   } else {
-    const grip = handMode === "each" ? "grip: left moves 1, right moves 2" : "grip: grab";
+    const grip = handMode === "each" ? "grip: right moves 1, left moves 2" : "grip: grab";
     ctx.fillText(
       `trigger: use the tool on the molecule, press a button or residue here | ${grip} | stick: zoom | A: menu | B: undo`,
       SEQ_PAD,
