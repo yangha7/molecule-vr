@@ -105,9 +105,14 @@ def test_static_mode_loads_and_switches_without_a_server(static_site):
         # only the baked representations are offered
         offered = page.eval_on_selector_all("#rep-checkboxes input", "els => els.map(e => e.value)")
         assert offered == ["cartoon", "sticks", "spheres"]
-        assert not page.is_visible("#add-object-button")
+        # further molecules can be added (the page keeps the list), but only
+        # baked ones; NMR states need the server
+        assert page.is_visible("#add-object-button")
+        assert not page.is_visible("#frame-section")
         molecules = page.eval_on_selector_all("#molecule-select option", "els => els.map(e => e.value)")
         assert molecules == ["1crn", "caffeine"]
+        addable = page.eval_on_selector_all("#add-object-select option", "els => els.map(e => e.value)")
+        assert addable == ["1crn", "caffeine"]
 
         page.check("#rep-checkboxes input[value='sticks']")
         _wait_loaded(page, "1crn__sticks__default.glb")

@@ -187,10 +187,10 @@ def test_pick_reports_object_name_for_multi_object_scenes(client):
     client.get("/api/scene?molecule=1crn&rep=spheres")
     client.post("/api/objects", json={"molecule": "caffeine"})
 
-    # Query the real running server session for the *actual* (auto-arranged)
-    # coordinates -- a separate PymolSession would arrange "1crn"/"caffeine"
-    # differently (the server's primary "mol" object is never auto-arranged,
-    # only additional objects are), so it can't be used as a stand-in here.
+    # Query the real running server session for the actual coordinates: the
+    # server keeps additional objects in their file's frame (the page places
+    # them), so a separate PymolSession with its auto-arrangement can't be
+    # used as a stand-in here.
     from webxr.server import _get_session
 
     caffeine_atom_0 = _get_session().cmd.get_model("caffeine").atom[0]

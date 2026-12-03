@@ -30,7 +30,11 @@ from webxr import server
 HERE = os.path.dirname(__file__)
 DEFAULT_OUT = os.path.join(os.path.dirname(HERE), "_site")
 
-MOLECULES = ["1crn", "caffeine", "1mbn", "1bna", "4hhb", "1lyz", "1gfl", "1le0"]
+MOLECULES = [
+    "1crn", "caffeine", "1mbn", "1bna", "4hhb", "1lyz", "1gfl", "1le0",
+    # two halves of one entry each, for docking practice (tools/split_complex.py)
+    "3ptb_trypsin", "3ptb_benzamidine", "101d_dna", "101d_netropsin",
+]
 
 # One file per representation: the frontend loads each as its own layer and
 # mixes them per residue in the browser, so no combinations are baked.

@@ -44,6 +44,8 @@
     #opacity-buttons button { width: 23%; margin-top: 2px; padding: 1px 0; }
     #undo, #redo { width: 48%; margin-bottom: 2px; }
     #controls button:disabled { opacity: 0.4; }
+    #dock-section button { width: 100%; margin-top: 2px; }
+    #dock-hud { min-height: 1.2em; margin: 4px 0; word-wrap: break-word; }
     #toggle-sequence, #clear-selection, #select-all, #invert-selection { width: 100%; font-family: monospace; margin-top: 2px; }
     #sequence-popout {
       position: fixed; left: 8px; bottom: 64px; right: 250px; z-index: 1;
@@ -74,9 +76,13 @@
         <option value="1lyz">1lyz</option>
         <option value="1gfl">1gfl</option>
         <option value="1le0">1le0 (NMR, 20 states)</option>
+        <option value="3ptb_trypsin">3ptb_trypsin</option>
+        <option value="3ptb_benzamidine">3ptb_benzamidine</option>
+        <option value="101d_dna">101d_dna</option>
+        <option value="101d_netropsin">101d_netropsin</option>
       </select>
     </section>
-    <section data-server-only>
+    <section>
       <h4>additional objects &mdash; view multiple molecules at once</h4>
       <select id="add-object-select">
         <option value="1crn">1crn</option>
@@ -87,9 +93,30 @@
         <option value="1lyz">1lyz</option>
         <option value="1gfl">1gfl</option>
         <option value="1le0">1le0 (NMR, 20 states)</option>
+        <option value="3ptb_trypsin">3ptb_trypsin</option>
+        <option value="3ptb_benzamidine">3ptb_benzamidine</option>
+        <option value="101d_dna">101d_dna</option>
+        <option value="101d_netropsin">101d_netropsin</option>
       </select>
       <button id="add-object-button" type="button">add</button>
       <ul id="object-list"></ul>
+    </section>
+    <section id="dock-section" hidden>
+      <h4>docking &mdash; molecule 1 in the left hand, 2 in the right</h4>
+      <label class="rep-option">grips
+        <select id="hand-mode">
+          <option value="together">move everything together</option>
+          <option value="each">one molecule per hand</option>
+        </select>
+      </label>
+      <label class="rep-option">1 <select id="dock-first"></select></label>
+      <label class="rep-option">2 <select id="dock-second"></select></label>
+      <label class="rep-option"><input type="checkbox" id="dock-contacts" checked /> show contacts and clashes</label>
+      <div id="dock-hud" class="slow-hint"></div>
+      <button id="dock-swap" type="button">swap 1 and 2</button>
+      <button id="dock-start" type="button">start pose</button>
+      <button id="dock-crystal" type="button">crystal pose</button>
+      <div class="slow-hint">desktop: Shift+drag moves the molecule under the pointer, Shift+Alt+drag turns it</div>
     </section>
     <section id="frame-section" data-server-only hidden>
       <h4>state / frame</h4>

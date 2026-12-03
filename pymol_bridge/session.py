@@ -26,17 +26,22 @@ class PymolSession:
         self._next_x = 0.0
         return object_name
 
-    def add_object(self, path, base_name=None, margin=5.0):
+    def add_object(self, path, base_name=None, margin=5.0, arrange=True):
         """Load `path` as an ADDITIONAL object, keeping whatever's already loaded.
 
         Real PDB coordinate frames are independent per structure and often
-        overlap near the origin by coincidence, so unlike `load` this also
-        auto-arranges the new object along a simple world-space grid (via
+        overlap near the origin by coincidence, so with `arrange` this also
+        moves the new object along a simple world-space grid (via
         real `cmd.translate(..., camera=0)`, verified directly to be a
         model-space move unaffected by the current camera/view) so multiple
         objects render side by side instead of on top of each other -- real
         PyMOL itself has no auto-layout, this is this project's own UX
         addition on top of it.
+
+        `arrange=False` keeps the file's own coordinates. The web viewer
+        uses that and places objects itself, so that two halves of one PDB
+        entry keep their shared frame and a docked pose can be compared with
+        the crystal pose.
         """
         if base_name is None:
             base_name = os.path.splitext(os.path.basename(path))[0]
@@ -49,6 +54,8 @@ class PymolSession:
             n += 1
 
         self.cmd.load(path, name)
+        if not arrange:
+            return name
         (minx, _, minz), (maxx, _, maxz) = self.cmd.get_extent(name)
         width = maxx - minx
         cx = (minx + maxx) / 2

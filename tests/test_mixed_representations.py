@@ -24,7 +24,7 @@ FARTHEST_DRAWN_TRIANGLE_JS = """([rep, atoms]) => {
     model.traverse((mesh) => {
         // every layer of this representation (one per colouring scheme in use)
         let layer = mesh;
-        while (layer && !layer.name.startsWith(`layer-${rep}-`)) layer = layer.parent;
+        while (layer && !layer.name.startsWith(`layer-mol-${rep}-`)) layer = layer.parent;
         if (!layer || !mesh.isMesh || !mesh.visible) return;
         const matrix = new three.Matrix4().multiplyMatrices(toModel, mesh.matrixWorld);
         const position = mesh.geometry.attributes.position;
@@ -221,7 +221,7 @@ def test_spheres_and_balls_are_shaded_smooth(live_server):
         let worst = 1, checked = 0, flat = 0, meshes = 0;
         model.traverse((mesh) => {
             let layer = mesh;
-            while (layer && !layer.name.startsWith(`layer-${rep}-`)) layer = layer.parent;
+            while (layer && !layer.name.startsWith(`layer-mol-${rep}-`)) layer = layer.parent;
             if (!layer || !mesh.isMesh || !mesh.visible) return;
             meshes += 1;
             if (mesh.material.flatShading) flat += 1;

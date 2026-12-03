@@ -1,0 +1,65 @@
+REMARK   1 FROM PDB ENTRY 101D, WATERS REMOVED, SELECTION: (resn NT)
+CRYST1   24.270   39.620   63.570  90.00  90.00  90.00 P 21 21 21    1
+HETATM    1  C1   NT B  25      10.388  19.251  16.217  1.00 28.86           C  
+HETATM    2  N1   NT B  25      11.570  18.812  16.070  1.00 26.98           N  
+HETATM    3  O1   NT B  25       8.024  19.996  13.248  1.00 18.33           O  
+HETATM    4  C2   NT B  25      10.371  20.123  13.915  1.00 29.06           C  
+HETATM    5  N2   NT B  25       9.754  19.105  17.316  1.00 29.03           N  
+HETATM    6  O2   NT B  25       6.822  24.469   8.042  1.00 40.41           O  
+HETATM    7  C3   NT B  25       9.147  20.484  13.038  1.00 27.54           C  
+HETATM    8  N3   NT B  25       9.861  19.846  15.231  1.00 31.99           N  
+HETATM    9  O3   NT B  25       9.259  25.900   1.863  1.00 36.71           O  
+HETATM   10  C4   NT B  25       8.485  21.787  11.220  1.00 29.42           C  
+HETATM   11  N4   NT B  25       9.465  21.339  12.110  1.00 27.55           N  
+HETATM   12  C5   NT B  25       8.917  22.465  10.114  1.00 31.20           C  
+HETATM   13  N5   NT B  25       6.732  22.369  10.025  1.00 31.39           N  
+HETATM   14  C6   NT B  25       7.820  22.805   9.383  1.00 32.91           C  
+HETATM   15  N6   NT B  25       8.519  23.388   7.158  1.00 34.19           N  
+HETATM   16  C7   NT B  25       7.143  21.728  11.176  1.00 28.87           C  
+HETATM   17  N7   NT B  25       7.888  25.539   4.278  1.00 32.61           N  
+HETATM   18  C8   NT B  25       5.313  22.512   9.624  1.00 31.13           C  
+HETATM   19  N8   NT B  25      10.667  24.212   2.403  1.00 35.36           N  
+HETATM   20  C9   NT B  25       7.701  23.590   8.124  1.00 33.53           C  
+HETATM   21  N9   NT B  25      12.407  26.121  -1.627  1.00 42.63           N  
+HETATM   22  C10  NT B  25       8.436  24.144   5.918  1.00 35.10           C  
+HETATM   23  N10  NT B  25      13.773  24.596  -0.566  1.00 43.85           N  
+HETATM   24  C11  NT B  25       9.344  23.911   4.876  1.00 36.86           C  
+HETATM   25  C12  NT B  25       8.980  24.790   3.865  1.00 34.66           C  
+HETATM   26  C13  NT B  25       7.589  25.131   5.518  1.00 31.93           C  
+HETATM   27  C14  NT B  25       7.198  26.573   3.547  1.00 32.87           C  
+HETATM   28  C15  NT B  25       9.623  25.004   2.587  1.00 32.56           C  
+HETATM   29  C16  NT B  25      11.582  24.172   1.246  1.00 38.28           C  
+HETATM   30  C17  NT B  25      11.951  25.511   0.737  1.00 39.05           C  
+HETATM   31  C18  NT B  25      12.754  25.408  -0.572  1.00 45.66           C  
+CONECT    1    2    5    8
+CONECT    2    1
+CONECT    3    7
+CONECT    4    7    8
+CONECT    5    1
+CONECT    6   20
+CONECT    7    4    3   11
+CONECT    8    1    4
+CONECT    9   28
+CONECT   10   12   16   11
+CONECT   11    7   10
+CONECT   12   10   14
+CONECT   13   16   18   14
+CONECT   14   12   13   20
+CONECT   15   22   20
+CONECT   16   10   13
+CONECT   17   26   27   25
+CONECT   18   13
+CONECT   19   29   28
+CONECT   20   14    6   15
+CONECT   21   31
+CONECT   22   15   24   26
+CONECT   23   31
+CONECT   24   22   25
+CONECT   25   24   17   28
+CONECT   26   17   22
+CONECT   27   17
+CONECT   28   25    9   19
+CONECT   29   19   30
+CONECT   30   29   31
+CONECT   31   30   21   23
+END

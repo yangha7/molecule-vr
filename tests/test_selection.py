@@ -93,10 +93,19 @@ def test_select_by_pointing_and_by_sequence(live_server):
 
         # --- desktop sequence pop-out: real mouse click, then a real sweep ---
         page.click("#toggle-sequence")
-        box = page.locator("#sequence-canvas").bounding_box()
 
         def cell_xy(index):
+            # the pop-out scrolls once the menu is taller than it; bring the cell into view
             cell = page.evaluate(f"() => window.vrPymolDebug.sequenceCell({index})")
+            page.evaluate(
+                """(v) => {
+                    const popout = document.getElementById('sequence-popout');
+                    const canvas = document.getElementById('sequence-canvas');
+                    popout.scrollTop = v * canvas.clientHeight - popout.clientHeight / 2;
+                }""",
+                cell["v"],
+            )
+            box = page.locator("#sequence-canvas").bounding_box()
             return box["x"] + cell["u"] * box["width"], box["y"] + cell["v"] * box["height"]
 
         page.mouse.click(*cell_xy(2))
@@ -122,7 +131,7 @@ def test_select_by_pointing_and_by_sequence(live_server):
         )
         assert _expression(page) == "chain A and resi 3+5-7"
         assert page.evaluate(
-            "() => window.vrPymolDebug.model.getObjectByName('selection') !== undefined"
+            "() => window.vrPymolDebug.model.getObjectByName('selection-mol') !== undefined"
         ), "markers should be re-attached to the newly loaded model"
 
         # --- 3D board: trigger on a cell selects it and does not grab ---

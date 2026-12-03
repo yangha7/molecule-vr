@@ -59,7 +59,7 @@ Every menu action applies to the **selected residues**, or to the **whole molecu
 | --- | --- |
 | Trigger, on the molecule | Use the active pointer tool: select the residue under the ray, or pick an atom for a measurement |
 | Trigger, on the menu | Press a button; press a residue letter, or hold and sweep for a range |
-| Grip | Grab the molecule: one hand moves and rotates, two hands scale and rotate |
+| Grip | Grab the molecule: one hand moves and rotates, two hands scale and rotate. With two molecules and "1 + 2" chosen: the left grip moves molecule 1, the right grip molecule 2 (see [Docking](#docking)) |
 | Thumbstick forward / back | Zoom in / out about the center of the molecule |
 | A (right hand) or X (left hand) | Show or hide the menu |
 | B (right hand) or Y (left hand) | Undo the last change |
@@ -79,9 +79,29 @@ The menu is a board that floats below the molecule in VR and is a pop-out panel 
 | colour | coloring schemes (element, chain, rainbow, secondary structure, B-factor); nine solid colors; reset |
 | opacity | 100%, 75%, 50%, 25% |
 | groups | save, rename, delete; one button per saved group |
+| objects | `<` and `>` choose a molecule, "add" loads it beside what is loaded; one "remove" button per added molecule |
+| hands | (two or more molecules) together, 1 + 2, swap 1/2, contacts, start pose, crystal pose |
+| 1 left, 2 right | (two or more molecules) which molecule each hand moves; below them, the contact readout |
 | sequence | one bar per chain, which folds or unfolds its sequence and carries a "select" button for the whole chain; only the first chain starts unfolded |
 
 On desktop the side panel offers the same controls, and additionally the molecule, additional objects, state (frame), cartoon detail, stick radius, sphere scale, and background color. Dragging orbits; a click without dragging uses the pointer tool. Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z undo and redo.
+
+### Docking
+
+A second molecule can be loaded and moved against the first, one molecule in each hand. Neither has to be small: the two can be a protein and a ligand, or two macromolecules.
+
+1. Load the first molecule, then add the second (menu row "objects", or "additional objects" in the side panel). It is placed to the right of the first.
+2. The menu row "1 left" names molecule 1 and "2 right" names molecule 2; the newest molecule starts as molecule 2. With "1 + 2" (chosen automatically when a second molecule is added), the left grip moves molecule 1 and the right grip moves molecule 2, wherever the rays point. A held molecule follows the hand and turns as the hand turns, about its own centre. "together" gives the grips back to moving the whole scene.
+3. While either molecule moves, the page checks every heavy atom of molecule 2 against molecule 1 and draws:
+   - **polar contacts** (green dashes): an N or O of one molecule within 3.5 Å of an N or O of the other, the candidates for hydrogen bonds and salt bridges. Distance only, without PyMOL's angle test.
+   - **clashes** (red rods, drawn through everything): two atoms whose van der Waals spheres overlap by 0.6 Å or more (UCSF Chimera's cutoff), or by 1.0 Å or more for an N/O pair.
+
+   The readout, for example `6 polar contacts · no clashes · RMSD 0.00 Å`, floats above molecule 2 and is shown in the menu and the side panel. Waters, hydrogens and metal ions are not checked.
+4. "start pose" puts both molecules back where they were placed. Each release of a grip is one undo step.
+
+Where both molecules are halves of one PDB entry (the fixtures named `<entry>_<part>`), the readout adds the root-mean-square deviation (RMSD) of the smaller one from its crystal position relative to the other, and "crystal pose" shows that position. For benzamidine in trypsin (`3ptb_trypsin`, `3ptb_benzamidine`), the crystal pose gives six polar contacts, among them the salt bridge from the amidine N1 and N2 to Asp189 OD1 (2.92 Å) and OD2 (2.87 Å).
+
+On desktop, Shift+drag on a molecule moves it in the plane of the screen and Shift+Alt+drag turns it; the side panel's "docking" section offers the same choices as the menu.
 
 ### Example: the hydrogen bonds of a base pair
 
@@ -114,19 +134,20 @@ The pair is drawn with its polar hydrogens and three dashed hydrogen bonds: N1�
 - The bundled structures contain no hydrogens. When a structure is loaded, PyMOL adds the polar ones, those bonded to nitrogen or oxygen, with `h_add`. Waters are excluded.
 - "H atoms" shows these hydrogens on sticks, ball and stick, lines or spheres.
 - Hydrogen bonds are the result of PyMOL's "find polar contacts" (`cmd.distance` with `mode=2`), with waters excluded. Each is drawn as a dashed line, from the hydrogen to the acceptor when the donor's hydrogens are shown and between the two heavy atoms otherwise.
+- Only bonds within one molecule are taken from PyMOL, since PyMOL finds them where the molecules are in their files and the page moves molecules. Between the two molecules being docked, the page's own polar contacts take their place.
 
 **Measurement**
 - Distance (two atoms, in Å), angle (three atoms, in degrees) and dihedral (four atoms, in degrees, International Union of Pure and Applied Chemistry sign convention).
 - Values agree with PyMOL's `get_distance`, `get_angle` and `get_dihedral` to within 0.002 in the test suite.
+- A measurement between atoms of two molecules follows them and updates its value while either is moved.
 - While a measuring tool is active, the atom under the controller's ray is highlighted before it is picked. Only atoms of residues that are drawn can be picked; a residue shown only as cartoon offers its Cα.
 
 **Undo and redo**
-- Cover the selection, shown representations, coloring, opacity, hydrogens, hydrogen bonds, groups and measurements.
-- One button press, trigger pull or sweep is one step.
-- Do not cover the view (grab, zoom) or the choice of molecule; loading another molecule starts a new history.
+- Cover the selection, shown representations, coloring, opacity, hydrogens, hydrogen bonds, groups, measurements, and where each molecule has been moved.
+- One button press, trigger pull, sweep or grip release is one step.
+- Do not cover the view (grab of the whole scene, zoom) or the set of loaded molecules; loading or removing a molecule starts a new history.
 
 **Live server only**
-- Additional objects in the same scene, arranged side by side.
 - States of a multi-state structure, such as the 20 models of the nuclear magnetic resonance (NMR) structure `1le0`.
 - Cartoon detail (flat sheets, smooth loops), stick radius, and sphere scale.
 
@@ -158,17 +179,23 @@ Computed in the browser: which triangles belong to which residue, per-residue vi
 | `1lyz` | Hen egg-white lysozyme | 1102 |
 | `1gfl` | Green fluorescent protein, two chains | 3950 |
 | `1le0` | Tryptophan zipper 1, NMR, 20 models | 4400 |
+| `3ptb_trypsin` | Bovine beta-trypsin with its calcium ion, from 3PTB | 1630 |
+| `3ptb_benzamidine` | Benzamidine, the inhibitor bound in 3PTB | 9 |
+| `101d_dna` | DNA dodecamer CGCGAATTCGCG (one C is 5-bromo-C) with a magnesium ion, from 101D | 489 |
+| `101d_netropsin` | Netropsin, the minor-groove binder bound in 101D | 31 |
+
+The last four are the two halves of PDB entries 3PTB and 101D, waters removed, made with `tools/split_complex.py` (the commands are in its docstring). Each half keeps the entry's coordinates.
 
 **Server endpoints.** All return JavaScript Object Notation (JSON) unless noted.
 
 | Endpoint | Returns |
 | --- | --- |
 | `GET /api/scene?molecule=&export=0&...` | Loads a molecule or updates display settings; returns the loaded objects and settings |
-| `GET /api/layer?rep=&color=&h=` | glTF of one representation under one coloring scheme; `h=1` returns only the added hydrogens. Status 404 when PyMOL draws nothing for that representation |
+| `GET /api/layer?rep=&color=&h=&object=` | glTF of one representation under one coloring scheme; `h=1` returns only the added hydrogens; `object` limits it to one loaded object (the page asks per object). Status 404 when PyMOL draws nothing for that representation, or for an unknown object |
 | `GET /api/atoms` | Atom table: `object`, `index`, `name`, `resn`, `resi`, `chain`, `element`, `coord` (`[x, y, z]` in Å, three decimals). Added hydrogens are not included |
 | `GET /api/hydrogens` | Added hydrogens, in the same format plus `parent`, the `index` of the bonded N or O |
 | `GET /api/hbonds` | Rows `[object_a, index_a, object_b, index_b, hydrogen]`. `a` and `b` are the heavy atoms; where PyMOL reported the bond through a hydrogen, `a` is the donor and `hydrogen` is that hydrogen's `index`, otherwise `hydrogen` is null |
-| `GET`, `POST /api/objects`, `DELETE /api/objects/<name>` | List, add or remove additional objects |
+| `GET`, `POST /api/objects`, `DELETE /api/objects/<name>` | List, add or remove additional objects. An added object keeps its file's coordinates; the page places it |
 | `GET /api/pick`, `GET /api/distance` | Nearest atom to a point, and the distance between two atoms. Retained for other clients; the page no longer calls them |
 
 **Static build files.** `baked/manifest.json` lists the molecules, representations and schemes, and maps `"<molecule>|<rep>|<scheme>"`, with a `|H` suffix for hydrogen layers, to a binary glTF (`.glb`) file with positions quantized to 16-bit integers. `baked/atoms/`, `baked/hydrogens/` and `baked/hbonds/` hold one JSON file per molecule in the formats above.
@@ -184,7 +211,7 @@ python -m webxr.bake_static     # writes _site/
 
 A bake followed by an upload has taken under 10 min on the development machine. The script replaces the `gh-pages` branch with a single commit each time, because the baked files are large and can be regenerated.
 
-The hosted build omits what needs PyMOL at view time: the nonbonded, nb_spheres, mesh and dots representations, additional objects, NMR states, and the cartoon and size settings.
+The hosted build omits what needs PyMOL at view time: the nonbonded, nb_spheres, mesh and dots representations, NMR states, and the cartoon and size settings. Additional objects, and so docking, work: the page keeps the list of objects itself and loads each molecule's baked files.
 
 ## Testing
 
@@ -192,10 +219,10 @@ The hosted build omits what needs PyMOL at view time: the nonbonded, nb_spheres,
 python -m pytest -q
 ```
 
-Expected output, with a run time of about 2 min on the development machine:
+Expected output, with a run time of about 2.5 min on the development machine:
 
 ```
-94 passed in 121.89s (0:02:01)
+101 passed in 141.50s (0:02:21)
 ```
 
 The tests use pymol-open-source itself, without mocks, and drive the page in headless Chromium through Playwright. VR input is exercised in two ways: by calling the page's controller handlers directly, and, in `tests/test_static_site.py`, through Meta's Immersive Web Emulation Runtime, which presents an emulated Quest 3 to the page. That test downloads the emulator from esm.sh and therefore needs network access.
@@ -207,11 +234,13 @@ The tests use pymol-open-source itself, without mocks, and drive the page in hea
 - `webxr/server.py` — Flask server and the PyMOL operations behind each endpoint.
 - `webxr/static/` — the page (`index.html`, `app.js`) and vendored three.js; no build step.
 - `webxr/bake_static.py`, `webxr/publish_pages.sh` — the static build and its publication.
+- `tools/split_complex.py` — splits a PDB entry into the two fixture files used for docking.
 - `tests/` — pytest suite and the PDB fixtures.
 
 ## Known limitations
 
-- **Physical headset.** [TK: confirm controller mapping, menu legibility, and the system keyboard on a physical Meta Quest headset.] To date the VR interaction has been verified only in headless Chromium and the Quest 3 emulator, which provides no system keyboard.
+- **Physical headset.** [TK: confirm controller mapping, menu legibility, the system keyboard, and one-molecule-per-hand docking on a physical Meta Quest headset.] To date the VR interaction has been verified only in headless Chromium and the Quest 3 emulator, which provides no system keyboard.
+- **Docking is rigid.** Molecules move as rigid bodies; no bond rotates and no side chain moves. Contacts and clashes are geometric checks, not an energy or a docking score.
 - **Cut edges.** Where a cartoon, ribbon or surface is shown for some residues only, its edge follows triangle boundaries and is slightly ragged; PyMOL would draw an end cap.
 - **Bonds across a boundary.** Under a scheme that gives both atoms of a bond one color, PyMOL exports the bond as a single cylinder, which appears half drawn where only one of its two residues is shown.
 - **Rotatable hydrogens.** PyMOL places the hydrogens of hydroxyl groups (serine, threonine, tyrosine) in a generic orientation, not toward a hydrogen-bond partner. Backbone and nucleobase N–H hydrogens are determined by geometry and are not affected.

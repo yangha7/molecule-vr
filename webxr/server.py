@@ -193,6 +193,10 @@ def _export_current_scene(session, settings):
         session.cmd.hide("everything", "hydro")
     if not settings["waters"]:
         session.cmd.hide("everything", "solvent")
+    if settings.get("object"):
+        # One object only: the page gives each object its own layers, so
+        # that it can be moved on its own.
+        session.cmd.hide("everything", f"not {settings['object']}")
 
     max_states = session.cmd.count_states("all") if _objects else 1
     frame = max(1, min(settings.get("frame", 1), max_states))
@@ -284,13 +288,18 @@ def add_object_to_scene(molecule):
     """Load `molecule` as an additional object, keeping the primary "mol"
     object (and any other additional objects) as they are. Returns the
     (possibly de-duplicated) object name actually used and the new
-    `max_states` across the whole scene."""
+    `max_states` across the whole scene.
+
+    The object keeps its file's coordinates: the page places each object
+    itself and moves it as a rigid body, and two halves of one PDB entry
+    (`3ptb_trypsin`, `3ptb_benzamidine`) share that entry's frame, which is
+    what a docked pose is compared with."""
     pdb_path = os.path.join(FIXTURES_DIR, f"{molecule}.pdb")
     if not os.path.isfile(pdb_path):
         raise FileNotFoundError(molecule)
     with _lock:
         session = _get_session()
-        name = session.add_object(pdb_path, base_name=molecule)
+        name = session.add_object(pdb_path, base_name=molecule, arrange=False)
         _objects[name] = molecule
         _add_polar_hydrogens(session, name)
         _capture_default_colors(session, name)
@@ -437,10 +446,17 @@ def api_layer():
     coloured by different schemes. 404 when PyMOL draws
     nothing for this representation (cartoon of a small molecule, nonbonded
     of a structure with no waters or ions).
+
+    `object` limits the layer to one loaded object (the page loads every
+    object's layers separately, so that each can be moved on its own);
+    without it the layer covers the whole scene.
     """
     rep = request.args.get("rep")
     if rep not in LAYER_REPS:
         return jsonify({"ok": False, "error": f"unknown representation {rep!r}"}), 400
+    only_object = request.args.get("object")
+    if only_object is not None and only_object not in _objects:
+        return jsonify({"ok": False, "error": f"no such object {only_object!r}"}), 404
     color = request.args.get("color", _display_settings["color"])
     if color not in _COLOR_SCHEMES:
         return jsonify({"ok": False, "error": f"unknown color scheme {color!r}"}), 400
@@ -452,7 +468,13 @@ def api_layer():
         session = _get_session()
         _export_current_scene(
             session,
-            {**_display_settings, "rep": rep, "color": color, "hydrogens_only": hydrogens_only},
+            {
+                **_display_settings,
+                "rep": rep,
+                "color": color,
+                "hydrogens_only": hydrogens_only,
+                "object": only_object,
+            },
         )
         if not has_geometry(GLTF_PATH):
             return jsonify({"ok": False, "error": f"nothing to draw as {rep}"}), 404

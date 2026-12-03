@@ -204,7 +204,7 @@ def test_vr_tool_picks_the_atom_under_the_ray_and_hbonds_follow_selection(live_s
         assert hbonds["pairs"] == len(pairs) and hbonds["shown"] == len(touching)
         assert all(any("ARG10" in end for end in pair) for pair in hbonds["shownPairs"])
         assert hbonds["dashes"] >= hbonds["shown"]  # several dashes per bond
-        assert page.evaluate(f"() => {D}.model.getObjectByName('hbonds') !== undefined")
+        assert page.evaluate(f"() => {D}.model.getObjectByName('hbonds-mol') !== undefined")
 
         # the side-panel box is ticked, with a dash while only some are shown
         assert page.is_checked("#show-hbonds")

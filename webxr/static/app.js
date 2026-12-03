@@ -46,6 +46,44 @@ let currentModel = null;
 let currentFit = null; // {scale, center, position} computed once per molecule, reapplied by "reset view"
 const loader = new GLTFLoader();
 
+// --- objects: one rigid body each ---
+//
+// Every loaded object (the first molecule and any added after it) hangs off
+// `currentModel` in a group of its own, whose transform is the object's
+// pose. Atom coordinates and layer geometry stay in the object's file frame;
+// the pose places it in the model's frame. Moving an object is therefore a
+// change of one matrix, and two objects cut from one PDB entry (whose files
+// share that entry's frame) are in their crystal arrangement exactly when
+// their poses are equal.
+const objectRoots = new Map(); // object name -> THREE.Group, child of currentModel
+const PLACEMENT_MARGIN = 5; // Angstroms between objects placed side by side
+
+// An atom's position in the model's frame (currentModel's local space, in
+// Angstroms): its file coordinates moved by its object's pose.
+function modelPosition(atom, target = new THREE.Vector3()) {
+  target.fromArray(atom.coord);
+  const root = objectRoots.get(atom.object);
+  if (root) target.applyMatrix4(root.matrix);
+  return target;
+}
+
+// Bounding box of each object's atoms, in its file frame.
+function objectBoxes(atoms) {
+  const boxes = new Map();
+  const point = new THREE.Vector3();
+  for (const atom of atoms) {
+    if (!boxes.has(atom.object)) boxes.set(atom.object, new THREE.Box3());
+    boxes.get(atom.object).expandByPoint(point.fromArray(atom.coord));
+  }
+  return boxes;
+}
+
+function setPose(root, matrix) {
+  matrix.decompose(root.position, root.quaternion, root.scale);
+  root.scale.set(1, 1, 1); // rigid: an object never changes size against another
+  root.updateMatrix();
+}
+
 // --- scene: one layer per representation ---
 //
 // Each representation (cartoon, sticks, ...) of the current molecule is
@@ -60,10 +98,8 @@ const loader = new GLTFLoader();
 // only replaced when the set of loaded objects changes, so changing
 // representation or colour no longer resets the view.
 
-function fitToAtoms(atoms) {
-  const box = new THREE.Box3();
-  const point = new THREE.Vector3();
-  for (const atom of atoms) box.expandByPoint(point.fromArray(atom.coord));
+function fitToBox(placed) {
+  const box = placed.clone();
   if (box.isEmpty()) box.setFromCenterAndSize(new THREE.Vector3(), new THREE.Vector3(2, 2, 2));
   box.expandByScalar(2); // Angstroms: about one atom radius, so spheres fit too
   const size = box.getSize(new THREE.Vector3());
@@ -92,11 +128,21 @@ function applyFit(object, fit) {
   object.position.copy(fit.position);
 }
 
-function startNewModel(atoms) {
+// A new set of objects. Objects that were already loaded (same name, same
+// molecule) keep their pose and their start pose; new ones are placed to the
+// right of everything placed so far, level with the first object.
+function startNewModel(atoms, objects) {
+  const kept = new Map();
+  for (const [name, root] of objectRoots) {
+    if (objects[name] === sceneObjects[name]) {
+      kept.set(name, { pose: root.matrix.clone(), start: root.userData.startPose });
+    }
+  }
   if (currentModel) currentModel.parent?.remove(currentModel);
   // Everything that hung off the old model goes with it.
   grabbers.length = 0;
   twoHand = null;
+  objectGrabs.clear();
   measurementGroup = null;
   pendingPicks = [];
   measurements = [];
@@ -104,12 +150,45 @@ function startNewModel(atoms) {
   hoverMarker = null;
   hoverAtom = null;
   measureHud.textContent = " ";
-  selectionMarkers = null;
-  hbondDashes = null;
+  selectionMarkers = [];
+  hbondDashes = [];
   shownHbonds.clear();
+  dockVisuals = null;
   currentModel = new THREE.Group();
   currentModel.name = "molecule";
-  currentFit = fitToAtoms(atoms);
+  objectRoots.clear();
+  const boxes = objectBoxes(atoms);
+  const placed = new THREE.Box3();
+  let level = null; // centre of the first object, as placed: the others line up with it
+  for (const name of Object.keys(objects)) {
+    const root = new THREE.Group();
+    root.name = `object-${name}`;
+    root.userData.objectName = name;
+    const box = boxes.get(name) || new THREE.Box3(new THREE.Vector3(), new THREE.Vector3());
+    root.userData.center = box.getCenter(new THREE.Vector3()); // file frame: the pivot it turns about
+    if (kept.has(name)) {
+      setPose(root, kept.get(name).pose);
+      root.userData.startPose = kept.get(name).start;
+    } else {
+      if (!placed.isEmpty()) {
+        const center = root.userData.center;
+        const size = box.getSize(new THREE.Vector3());
+        root.position.set(
+          placed.max.x + PLACEMENT_MARGIN + size.x / 2 - center.x,
+          level.y - center.y,
+          level.z - center.z,
+        );
+      }
+      root.updateMatrix();
+      root.userData.startPose = root.matrix.clone();
+    }
+    const box2 = box.clone().applyMatrix4(root.matrix);
+    if (!level) level = box2.getCenter(new THREE.Vector3());
+    placed.union(box2);
+    currentModel.add(root);
+    objectRoots.set(name, root);
+  }
+  currentFit = fitToBox(placed);
   applyFit(currentModel, currentFit);
   scene.add(currentModel);
 }
@@ -230,31 +309,56 @@ function nearestAtom(grid, x, y, z) {
 const VDW_RADIUS = { H: 1.2, C: 1.7, N: 1.55, O: 1.52, S: 1.8, P: 1.8, F: 1.47 };
 const VDW_DEFAULT = 1.8;
 
-let atomGrids = null; // built on demand for the current atom table
+let atomGrids = new Map(); // object name -> grids over its atoms, built on demand
 
-function getAtomGrids() {
-  if (!atomGrids) {
+// Grids over one object's atoms, in its file frame. Per object, because two
+// objects can overlap in their file frames (the two halves of a complex do)
+// and a triangle must only ever be handed to an atom of its own object.
+function getAtomGrids(object) {
+  if (!atomGrids.has(object)) {
+    const atoms = sceneAtoms.filter((atom) => atom.object === object);
     // Cartoon and ribbon run through the C-alphas, so their triangles are
     // matched against C-alphas only: cuts then fall midway between residues
     // instead of wherever a side chain happens to come close. Residues with
     // no C-alpha (nucleic acids, ligands) keep all their atoms.
     const hasAlphaCarbon = new Set(
-      sceneAtoms.filter((atom) => atom.name === "CA").map((atom) => residueKey(atom)),
+      atoms.filter((atom) => atom.name === "CA").map((atom) => residueKey(atom)),
     );
-    atomGrids = {
-      all: buildAtomGrid(sceneAtoms),
+    atomGrids.set(object, {
+      all: buildAtomGrid(atoms),
       backbone: buildAtomGrid(
-        sceneAtoms.filter((atom) => atom.name === "CA" || !hasAlphaCarbon.has(residueKey(atom))),
+        atoms.filter((atom) => atom.name === "CA" || !hasAlphaCarbon.has(residueKey(atom))),
       ),
-    };
+    });
   }
-  return atomGrids;
+  return atomGrids.get(object);
+}
+
+// The atom nearest a point given in the model's frame, over every object,
+// or null.
+function nearestAtomInModel(point) {
+  let best = null;
+  let bestDist = Infinity;
+  const local = new THREE.Vector3();
+  const inverse = new THREE.Matrix4();
+  for (const [name, root] of objectRoots) {
+    const grid = getAtomGrids(name).all;
+    if (grid.atoms.length === 0) continue;
+    local.copy(point).applyMatrix4(inverse.copy(root.matrix).invert());
+    const atom = nearestAtom(grid, local.x, local.y, local.z);
+    const dist = local.distanceToSquared(new THREE.Vector3().fromArray(atom.coord));
+    if (dist < bestDist) {
+      best = atom;
+      bestDist = dist;
+    }
+  }
+  return best;
 }
 
 // Returns a function (x, y, z, nx, ny, nz) -> residue ordinal for a
-// triangle with that centroid and unit normal, in atom coordinates.
-function residueAssigner(rep) {
-  const grids = getAtomGrids();
+// triangle of `object` with that centroid and unit normal, in its file frame.
+function residueAssigner(rep, object) {
+  const grids = getAtomGrids(object);
   const ordinalOf = (atom) => (atom ? residueByKey.get(residueKey(atom)).ordinal : -1);
   if (rep === "cartoon" || rep === "ribbon") {
     return (x, y, z) => ordinalOf(nearestAtom(grids.backbone, x, y, z));
@@ -326,10 +430,10 @@ function smoothLayer(root) {
 // Work out which residue every triangle of a freshly loaded layer belongs
 // to, and give each mesh an index buffer that can be rewritten to draw any
 // subset of them.
-function buildLayerParts(root, rep, hydrogens) {
+function buildLayerParts(root, rep, hydrogens, object) {
   // A hydrogen sits within about 1 A of the atom it is bonded to, so
   // "nearest atom" finds its residue whatever the representation.
-  const assign = residueAssigner(hydrogens ? "hydrogens" : rep);
+  const assign = residueAssigner(hydrogens ? "hydrogens" : rep, object);
   const parts = [];
   const vertex = new THREE.Vector3();
   root.updateMatrixWorld(true); // not yet in the scene, so "world" is the atom frame
@@ -455,7 +559,7 @@ function applyLayerMask(layer) {
   const mask = new Uint8Array(allResidues.length);
   for (const key of shownByRep.get(layer.rep)) {
     const residue = residueByKey.get(key);
-    if (!residue || schemeOfKey(key) !== layer.scheme) continue;
+    if (!residue || residue.object !== layer.object || schemeOfKey(key) !== layer.scheme) continue;
     if (layer.hydrogens && !hydrogenKeys.has(key)) continue;
     mask[residue.ordinal] = 1;
   }
@@ -504,16 +608,23 @@ function applyLayerMask(layer) {
   }
 }
 
-function layerUrl(rep, scheme, hydrogens) {
+function layerUrl(object, rep, scheme, hydrogens) {
   if (staticManifest) {
-    const key = `${sceneObjects.mol}|${rep}|${scheme}${hydrogens ? "|H" : ""}`;
+    const key = `${sceneObjects[object]}|${rep}|${scheme}${hydrogens ? "|H" : ""}`;
     return staticManifest.files[key] || null;
   }
   // cache-bust: the server re-exports on every request
   return (
-    `/api/layer?rep=${encodeURIComponent(rep)}&color=${encodeURIComponent(scheme)}` +
+    `/api/layer?object=${encodeURIComponent(object)}` +
+    `&rep=${encodeURIComponent(rep)}&color=${encodeURIComponent(scheme)}` +
     `${hydrogens ? "&h=1" : ""}&t=${Date.now()}`
   );
+}
+
+// Object names never contain "|" (the server and the static build both
+// reduce them to letters, digits and underscores).
+function objectOfKey(key) {
+  return key.slice(0, key.indexOf("|"));
 }
 
 function anyLayerLoading() {
@@ -540,22 +651,31 @@ function layerSettled() {
 // off, and if that leaves the scene empty fall back to sticks.
 function layerMissing(layer) {
   layer.state = "missing";
+  const ofObject = (key) => objectOfKey(key) === layer.object;
+  const deleteWhere = (keys) => {
+    for (const key of Array.from(keys)) if (ofObject(key)) keys.delete(key);
+  };
   if (layer.hydrogens) {
     // No N-H or O-H in this molecule (or a build without hydrogen layers):
     // nothing to overlay, and the representation itself is unaffected.
-    hydrogenKeys.clear();
-    hud.textContent = "no polar hydrogens to show for this molecule";
+    deleteWhere(hydrogenKeys);
+    hud.textContent = `no polar hydrogens to show for ${sceneObjects[layer.object] ?? layer.object}`;
     layerSettled();
     historyAmend = true;
     representationChanged();
     return;
   }
-  shownByRep.get(layer.rep).clear();
-  hud.textContent = `${layer.rep}: nothing to draw for this molecule`;
-  const nothingShown = availableReps.every((rep) => shownByRep.get(rep).size === 0);
-  const sticksMissing = layersOfRep("sticks").some((other) => other.state === "missing");
+  deleteWhere(shownByRep.get(layer.rep));
+  hud.textContent = `${layer.rep}: nothing to draw for ${sceneObjects[layer.object] ?? layer.object}`;
+  // A small molecule has no cartoon: show it as sticks instead of not at all.
+  const nothingShown = availableReps.every((rep) => !Array.from(shownByRep.get(rep)).some(ofObject));
+  const sticksMissing = layersOfRep("sticks").some(
+    (other) => other.object === layer.object && other.state === "missing",
+  );
   if (nothingShown && availableReps.includes("sticks") && !sticksMissing) {
-    allResidues.forEach((residue) => shownByRep.get("sticks").add(residue.key));
+    allResidues
+      .filter((residue) => residue.object === layer.object)
+      .forEach((residue) => shownByRep.get("sticks").add(residue.key));
   }
   layerSettled();
   // Not something the user did: undo should not step back into asking for
@@ -564,11 +684,11 @@ function layerMissing(layer) {
   representationChanged();
 }
 
-function loadLayer(rep, scheme, hydrogens) {
-  const key = `${rep}|${scheme}${hydrogens ? "|H" : ""}`;
-  const layer = { rep, scheme, hydrogens, state: "loading", root: null, parts: [] };
+function loadLayer(object, rep, scheme, hydrogens) {
+  const key = `${object}|${rep}|${scheme}${hydrogens ? "|H" : ""}`;
+  const layer = { object, rep, scheme, hydrogens, state: "loading", root: null, parts: [] };
   layers.set(key, layer);
-  const url = layerUrl(rep, scheme, hydrogens);
+  const url = layerUrl(object, rep, scheme, hydrogens);
   if (!url) {
     layerMissing(layer);
     return;
@@ -579,12 +699,12 @@ function loadLayer(rep, scheme, hydrogens) {
     (gltf) => {
       // The scene moved on while this downloaded (baked files can be
       // several MB) -- don't let a stale layer into the new scene.
-      if (layers.get(key) !== layer) return;
+      if (layers.get(key) !== layer || !objectRoots.has(object)) return;
       layer.root = gltf.scene;
-      layer.root.name = `layer-${rep}-${scheme}${hydrogens ? "-H" : ""}`;
+      layer.root.name = `layer-${object}-${rep}-${scheme}${hydrogens ? "-H" : ""}`;
       if (SMOOTH_REPS.has(rep)) smoothLayer(layer.root);
-      layer.parts = buildLayerParts(layer.root, rep, hydrogens);
-      currentModel.add(layer.root);
+      layer.parts = buildLayerParts(layer.root, rep, hydrogens, object);
+      objectRoots.get(object).add(layer.root);
       layer.state = "ready";
       applyLayerMask(layer);
       hud.textContent = `loaded ${url}`;
@@ -602,13 +722,14 @@ function loadLayer(rep, scheme, hydrogens) {
 // Bring what is drawn in line with the state: fetch layers that are now
 // needed, re-mask the ones already loaded, retire the ones no residue uses.
 function ensureLayers() {
-  const needed = new Map(); // layer key -> [rep, scheme, hydrogens]
+  const needed = new Map(); // layer key -> [object, rep, scheme, hydrogens]
   for (const rep of availableReps) {
     for (const key of shownByRep.get(rep)) {
+      const object = objectOfKey(key);
       const scheme = schemeOfKey(key);
-      needed.set(`${rep}|${scheme}`, [rep, scheme, false]);
+      needed.set(`${object}|${rep}|${scheme}`, [object, rep, scheme, false]);
       if (HYDROGEN_REPS.has(rep) && hydrogenKeys.has(key)) {
-        needed.set(`${rep}|${scheme}|H`, [rep, scheme, true]);
+        needed.set(`${object}|${rep}|${scheme}|H`, [object, rep, scheme, true]);
       }
     }
   }
@@ -620,10 +741,10 @@ function ensureLayers() {
     staleLayers.push(layer);
     layers.delete(key);
   }
-  for (const [key, [rep, scheme, hydrogens]] of needed) {
+  for (const [key, [object, rep, scheme, hydrogens]] of needed) {
     const layer = layers.get(key);
     if (!layer) {
-      if (!sceneChangePending) loadLayer(rep, scheme, hydrogens);
+      if (!sceneChangePending) loadLayer(object, rep, scheme, hydrogens);
     } else if (layer.state === "ready") {
       applyLayerMask(layer);
     }
@@ -634,11 +755,15 @@ function ensureLayers() {
 async function loadHydrogens() {
   if (sceneHydrogens) return sceneHydrogens;
   const epoch = sceneEpoch;
-  const url = staticManifest ? staticManifest.hydrogens?.[sceneObjects.mol] : "/api/hydrogens";
-  if (!url) return [];
-  const data = await (await fetch(url)).json();
+  let hydrogens;
+  if (staticManifest) {
+    // baked per molecule, with object "mol": one file per loaded object
+    hydrogens = await loadStaticPerObject((molecule) => staticManifest.hydrogens?.[molecule]);
+  } else {
+    hydrogens = (await (await fetch("/api/hydrogens")).json()).hydrogens;
+  }
   if (epoch !== sceneEpoch) return []; // the scene changed while this was in flight
-  sceneHydrogens = staticManifest ? data : data.hydrogens;
+  sceneHydrogens = hydrogens;
   hydrogensByParent = new Map();
   hydrogenById = new Map(sceneHydrogens.map((h) => [`${h.object}|${h.index}`, h]));
   for (const hydrogen of sceneHydrogens) {
@@ -734,9 +859,8 @@ async function syncScene() {
   let atoms;
   let objects;
   if (staticManifest) {
-    const molecule = moleculeSelect.value;
-    atoms = await loadStaticAtoms(molecule);
-    objects = { mol: molecule };
+    objects = { ...staticObjects };
+    atoms = await loadStaticPerObject((molecule) => staticManifest.atoms[molecule], objects);
     if (epoch !== sceneEpoch) return;
   } else {
     const data = await (await fetch("/api/atoms")).json();
@@ -745,12 +869,14 @@ async function syncScene() {
     objects = Object.fromEntries(data.objects.map((o) => [o.name, o.molecule]));
   }
   const newMolecule = !currentModel || JSON.stringify(objects) !== JSON.stringify(sceneObjects);
-  if (newMolecule) startNewModel(atoms);
+  if (newMolecule) startNewModel(atoms, objects);
   sceneHydrogens = null; // fetched again for the new scene if hydrogens are shown
   hydrogensByParent = new Map();
   hydrogenById = new Map();
   setSceneAtoms(atoms, objects);
+  if (newMolecule) dockingObjectsChanged();
   representationChanged();
+  posesChanged();
   if (hydrogenKeys.size > 0) await loadHydrogens();
   refreshHbonds();
   if (newMolecule) resetHistory(); // undo never reaches back into another molecule
@@ -768,6 +894,7 @@ function resetView() {
   }
   grabbers.length = 0;
   twoHand = null;
+  objectGrabs.clear(); // a held molecule's motion is measured against the old view
   camera.position.copy(DEFAULT_CAMERA_POSITION);
   controls.target.copy(DEFAULT_CONTROLS_TARGET);
   controls.update();
@@ -824,6 +951,7 @@ controllers.forEach((controller) => {
   // three.js reports what is driving each slot: a controller or a hand
   controller.addEventListener("connected", (event) => {
     controller.userData.isHand = isHandSource(event.data);
+    controller.userData.handedness = event.data?.handedness || "none";
     controller.getObjectByName("controller-ray").visible = !controller.userData.isHand;
     if (controller.userData.isHand) releaseController(controller);
     requestSequenceRedraw();
@@ -863,7 +991,15 @@ function controllerPositions() {
 
 function onGrabStart(event) {
   const controller = event.target;
-  if (grabbers.includes(controller) || !controllerModelHit(controller)) return;
+  if (controller.userData.isHand || grabbers.includes(controller) || objectGrabs.has(controller)) return;
+  // One molecule per hand: the grip moves this hand's molecule, wherever
+  // the ray points.
+  const own = handMode === "each" ? moleculeOfController(controller) : null;
+  if (own) {
+    startObjectGrab(controller, own);
+    return;
+  }
+  if (!controllerModelHit(controller)) return;
   grabbers.push(controller);
 
   if (grabbers.length === 1) {
@@ -887,6 +1023,12 @@ function onGrabStart(event) {
 
 function onGrabEnd(event) {
   const controller = event.target;
+  if (objectGrabs.has(controller)) {
+    objectGrabs.delete(controller);
+    scheduleHistoryCommit(); // the move, as one undo step
+    requestSequenceRedraw();
+    return;
+  }
   const index = grabbers.indexOf(controller);
   if (index === -1) return;
   grabbers.splice(index, 1);
@@ -918,6 +1060,93 @@ function updateTwoHandGrab() {
   const currentMidpoint = midpoint(posA, posB);
   const midpointDelta = new THREE.Vector3().subVectors(currentMidpoint, twoHand.startMidpoint);
   currentModel.position.addVectors(twoHand.startPosition, midpointDelta);
+}
+
+// --- one molecule per hand ---
+//
+// With two or more objects loaded, the menu names molecule 1 (left hand)
+// and molecule 2 (right hand), and in "one per hand" mode each grip moves
+// its own molecule as a rigid body. The molecule follows the hand's
+// movement and turns as the hand turns, but about the molecule's own
+// centre: turned about the controller, a molecule held at arm's length
+// would swing through the room at the slightest twist of the wrist.
+//
+// Poses are kept in the model's frame, so the scene can still be zoomed
+// with the thumbstick, and switching back to "together" grabs everything at
+// once as before.
+
+let handMode = "together"; // "together": grips move the whole scene; "each": one molecule per hand
+let dockPair = [null, null]; // object names: molecule 1 (left hand), molecule 2 (right hand)
+const objectGrabs = new Map(); // controller -> {name, handStart, handTurn, startPosition, startQuaternion}
+
+// Which molecule a controller moves: by the hand it is in, or, where the
+// browser does not say, the first controller is the left hand.
+function handOfController(controller) {
+  const handedness = controller.userData.handedness;
+  if (handedness === "left" || handedness === "right") return handedness;
+  return controllers.indexOf(controller) === 0 ? "left" : "right";
+}
+
+function moleculeOfController(controller) {
+  const name = dockPair[handOfController(controller) === "left" ? 0 : 1];
+  return name && objectRoots.has(name) ? name : null;
+}
+
+function startObjectGrab(controller, name) {
+  // one hand per molecule: a second grip on a held molecule does nothing
+  if (Array.from(objectGrabs.values()).some((grab) => grab.name === name)) return;
+  const root = objectRoots.get(name);
+  controller.updateMatrixWorld(true);
+  const handStart = new THREE.Vector3();
+  const handTurn = new THREE.Quaternion();
+  controller.matrixWorld.decompose(handStart, handTurn, new THREE.Vector3());
+  objectGrabs.set(controller, {
+    name,
+    handStart,
+    handTurn,
+    startPosition: root.position.clone(),
+    startQuaternion: root.quaternion.clone(),
+  });
+  requestSequenceRedraw();
+}
+
+// Move `root` so that, compared with its start pose, its centre has moved
+// by `shift` and it has turned by `turn` about that centre (both in the
+// model's frame).
+function moveObject(root, startPosition, startQuaternion, shift, turn) {
+  const center = root.userData.center;
+  const startCenter = center.clone().applyQuaternion(startQuaternion).add(startPosition);
+  root.quaternion.multiplyQuaternions(turn, startQuaternion).normalize();
+  root.position.copy(startCenter).add(shift).sub(center.clone().applyQuaternion(root.quaternion));
+  root.updateMatrix();
+}
+
+// A world-space shift and turn, as seen in the model's frame.
+function worldToModelMotion(worldShift, worldTurn) {
+  const modelPosition = new THREE.Vector3();
+  const modelQuaternion = new THREE.Quaternion();
+  const modelScale = new THREE.Vector3();
+  currentModel.updateMatrixWorld(true);
+  currentModel.matrixWorld.decompose(modelPosition, modelQuaternion, modelScale);
+  const inverse = modelQuaternion.clone().invert();
+  const shift = worldShift.clone().applyQuaternion(inverse).divideScalar(modelScale.x);
+  const turn = inverse.clone().multiply(worldTurn).multiply(modelQuaternion);
+  return { shift, turn };
+}
+
+function updateObjectGrabs() {
+  if (objectGrabs.size === 0 || !currentModel) return;
+  const handNow = new THREE.Vector3();
+  const turnNow = new THREE.Quaternion();
+  for (const [controller, grab] of objectGrabs) {
+    const root = objectRoots.get(grab.name);
+    if (!root) continue;
+    controller.matrixWorld.decompose(handNow, turnNow, new THREE.Vector3());
+    const worldTurn = turnNow.clone().multiply(grab.handTurn.clone().invert());
+    const { shift, turn } = worldToModelMotion(handNow.clone().sub(grab.handStart), worldTurn);
+    moveObject(root, grab.startPosition, grab.startQuaternion, shift, turn);
+  }
+  posesChanged();
 }
 
 // --- thumbstick zoom ---
@@ -1019,52 +1248,72 @@ function overlayMaterial(color) {
   return new THREE.MeshBasicMaterial({ color, depthTest: false });
 }
 
-function addMarker(coord, color) {
+// `position` is in the model's frame (see modelPosition).
+function addMarker(position, color) {
   const marker = new THREE.Mesh(new THREE.SphereGeometry(MARKER_RADIUS, 12, 12), overlayMaterial(color));
-  marker.position.fromArray(coord);
+  marker.position.copy(position);
   marker.renderOrder = 999;
   marker.raycast = () => {}; // never the thing a pointing ray hits
   ensureMeasurementGroup().add(marker);
   return marker;
 }
 
-function addRod(coordA, coordB) {
-  const a = new THREE.Vector3().fromArray(coordA);
-  const b = new THREE.Vector3().fromArray(coordB);
-  const rod = new THREE.Mesh(
-    new THREE.CylinderGeometry(MEASURE_LINE_RADIUS, MEASURE_LINE_RADIUS, a.distanceTo(b), 6, 1, true),
-    overlayMaterial(DONE_COLOR),
-  );
+// A cylinder of height 1 along +Y, stretched and turned onto a -> b.
+function placeRod(rod, a, b) {
   rod.position.addVectors(a, b).multiplyScalar(0.5);
-  // a cylinder's axis is +Y; turn it onto the a -> b direction
-  rod.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), b.sub(a).normalize());
+  rod.scale.set(1, a.distanceTo(b) || 1e-6, 1);
+  rod.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), b.clone().sub(a).normalize());
+}
+
+const ROD_GEOMETRY = new THREE.CylinderGeometry(MEASURE_LINE_RADIUS, MEASURE_LINE_RADIUS, 1, 6, 1, true);
+
+function addRod(a, b) {
+  const rod = new THREE.Mesh(ROD_GEOMETRY, overlayMaterial(DONE_COLOR));
+  placeRod(rod, a, b);
   rod.renderOrder = 999;
   rod.raycast = () => {};
   ensureMeasurementGroup().add(rod);
   return rod;
 }
 
-function addLabel(text, coord) {
+function makeLabel(width = 256) {
   const canvas = document.createElement("canvas");
-  canvas.width = 256;
+  canvas.width = width;
   canvas.height = 64;
-  const ctx = canvas.getContext("2d");
-  ctx.font = "bold 40px monospace";
-  const width = Math.min(250, ctx.measureText(text).width + 24);
-  ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
-  ctx.fillRect((256 - width) / 2, 4, width, 56);
-  ctx.fillStyle = "#ffffff";
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillText(text, 128, 34, 240);
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
   const label = new THREE.Sprite(
     new THREE.SpriteMaterial({ map: texture, depthTest: false, transparent: true }),
   );
-  label.position.fromArray(coord);
+  label.userData = { canvas, texture, text: null, aspect: width / 64 };
   label.renderOrder = 1000;
   label.raycast = () => {};
+  return label;
+}
+
+// Redrawn only when the text changes: a measurement across two molecules
+// changes value while one of them is being moved.
+function setLabelText(label, text) {
+  if (label.userData.text === text) return;
+  label.userData.text = text;
+  const { canvas, texture } = label.userData;
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.font = "bold 40px monospace";
+  const width = Math.min(canvas.width - 6, ctx.measureText(text).width + 24);
+  ctx.fillStyle = "rgba(0, 0, 0, 0.7)";
+  ctx.fillRect((canvas.width - width) / 2, 4, width, 56);
+  ctx.fillStyle = "#ffffff";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, canvas.width / 2, 34, canvas.width - 16);
+  texture.needsUpdate = true;
+}
+
+function addLabel(text, position) {
+  const label = makeLabel();
+  setLabelText(label, text);
+  label.position.copy(position);
   ensureMeasurementGroup().add(label);
   measurementLabels.push(label);
   return label;
@@ -1074,9 +1323,11 @@ function addLabel(text, coord) {
 // but are held at a fixed real-world size so zooming out doesn't shrink
 // them to nothing.
 function updateLabelScales() {
-  if (measurementLabels.length === 0 || !currentModel) return;
+  if (!currentModel) return;
+  const labels = dockVisuals ? [...measurementLabels, dockVisuals.label] : measurementLabels;
+  if (labels.length === 0) return;
   const height = LABEL_HEIGHT / currentModel.getWorldScale(new THREE.Vector3()).x;
-  for (const label of measurementLabels) label.scale.set(height * 4, height, 1);
+  for (const label of labels) label.scale.set(height * label.userData.aspect, height, 1);
 }
 
 function describeAtom(atom) {
@@ -1086,7 +1337,7 @@ function describeAtom(atom) {
 // Distance in Angstroms, angle (at the middle atom) and dihedral in degrees.
 // The dihedral follows the IUPAC sign convention, as PyMOL's get_dihedral.
 function measureValue(kind, atoms) {
-  const [a, b, c, d] = atoms.map((atom) => new THREE.Vector3().fromArray(atom.coord));
+  const [a, b, c, d] = atoms.map((atom) => modelPosition(atom));
   if (kind === "distance") return a.distanceTo(b);
   if (kind === "angle") return THREE.MathUtils.radToDeg(a.sub(b).angleTo(c.sub(b)));
   const b1 = b.clone().sub(a);
@@ -1097,26 +1348,48 @@ function measureValue(kind, atoms) {
   return THREE.MathUtils.radToDeg(Math.atan2(b2.length() * b1.dot(n2), n1.dot(n2)));
 }
 
+function measurementText(kind, value) {
+  return kind === "distance" ? `${value.toFixed(2)} Å` : `${value.toFixed(1)}°`;
+}
+
+// Where the label of a measurement sits: where the quantity lives -- mid-bond
+// for a distance, on the middle atom for an angle, on the central bond for
+// a dihedral.
+function measurementAnchor(kind, positions) {
+  if (kind === "angle") return positions[1].clone();
+  const [p, q] = kind === "distance" ? positions : [positions[1], positions[2]];
+  return p.clone().add(q).multiplyScalar(0.5);
+}
+
 function completeMeasurement(kind, picks) {
   const atoms = picks.map((pick) => pick.atom);
   const value = measureValue(kind, atoms);
-  const text = kind === "distance" ? `${value.toFixed(2)} Å` : `${value.toFixed(1)}°`;
+  const text = measurementText(kind, value);
   picks.forEach((pick) => pick.marker.material.color.setHex(DONE_COLOR));
-  for (let i = 0; i + 1 < atoms.length; i++) addRod(atoms[i].coord, atoms[i + 1].coord);
-  // the label sits where the quantity lives: mid-bond for a distance, on
-  // the middle atom for an angle, on the central bond for a dihedral
-  const anchor = new THREE.Vector3();
-  if (kind === "angle") {
-    anchor.fromArray(atoms[1].coord);
-  } else {
-    const [p, q] = kind === "distance" ? atoms : [atoms[1], atoms[2]];
-    anchor.fromArray(p.coord).add(new THREE.Vector3().fromArray(q.coord)).multiplyScalar(0.5);
-  }
-  addLabel(text, anchor.toArray());
-  measurements.push({ kind, atoms, value, text });
+  const positions = atoms.map((atom) => modelPosition(atom));
+  const rods = [];
+  for (let i = 0; i + 1 < atoms.length; i++) rods.push(addRod(positions[i], positions[i + 1]));
+  const label = addLabel(text, measurementAnchor(kind, positions));
+  measurements.push({ kind, atoms, value, text, markers: picks.map((pick) => pick.marker), rods, label });
   measureHud.textContent = `${atoms.map(describeAtom).join(" – ")}: ${text}`;
   requestSequenceRedraw();
   scheduleHistoryCommit();
+}
+
+// After a molecule moved: everything measured follows its atoms, and a
+// measurement between two molecules takes its new value.
+function updateMeasurementPositions() {
+  for (const pick of pendingPicks) modelPosition(pick.atom, pick.marker.position);
+  for (const m of measurements) {
+    const positions = m.atoms.map((atom) => modelPosition(atom));
+    m.markers.forEach((marker, i) => marker.position.copy(positions[i]));
+    m.rods.forEach((rod, i) => placeRod(rod, positions[i], positions[i + 1]));
+    m.value = measureValue(m.kind, m.atoms);
+    m.text = measurementText(m.kind, m.value);
+    setLabelText(m.label, m.text);
+    m.label.position.copy(measurementAnchor(m.kind, positions));
+  }
+  if (hoverAtom && hoverMarker) modelPosition(hoverAtom, hoverMarker.position);
 }
 
 // Feed one atom to the active measuring tool.
@@ -1126,7 +1399,7 @@ function addPick(atom) {
     measureHud.textContent = `${describeAtom(atom)} is already picked -- pick a different atom`;
     return;
   }
-  pendingPicks.push({ atom, marker: addMarker(atom.coord, PENDING_COLOR) });
+  pendingPicks.push({ atom, marker: addMarker(modelPosition(atom), PENDING_COLOR) });
   const needed = TOOL_ATOM_COUNT[kind];
   if (pendingPicks.length === needed) {
     const picks = pendingPicks;
@@ -1208,12 +1481,25 @@ function getPickableAtoms() {
 // The first pickable atom a world-space ray runs into, or null.
 function atomOnRay(origin, direction) {
   if (!currentModel) return null;
+  currentModel.updateMatrixWorld(true);
   const toModel = currentModel.matrixWorld.clone().invert();
-  const start = origin.clone().applyMatrix4(toModel);
-  const along = origin.clone().add(direction).applyMatrix4(toModel).sub(start).normalize();
+  const modelStart = origin.clone().applyMatrix4(toModel);
+  const modelAlong = origin.clone().add(direction).applyMatrix4(toModel).sub(modelStart).normalize();
+  // the ray in each object's own frame, where its atom coordinates are
+  const rays = new Map();
+  for (const [name, root] of objectRoots) {
+    const toObject = root.matrix.clone().invert();
+    rays.set(name, {
+      start: modelStart.clone().applyMatrix4(toObject),
+      along: modelAlong.clone().transformDirection(toObject),
+    });
+  }
   let best = null;
   let bestEntry = Infinity;
   for (const { atom, radius } of getPickableAtoms()) {
+    const ray = rays.get(atom.object);
+    if (!ray) continue;
+    const { start, along } = ray;
     const dx = atom.coord[0] - start.x;
     const dy = atom.coord[1] - start.y;
     const dz = atom.coord[2] - start.z;
@@ -1242,9 +1528,9 @@ function setHoverAtom(atom) {
   hoverAtom = atom;
   if (atom) {
     if (!hoverMarker || hoverMarker.parent !== ensureMeasurementGroup()) {
-      hoverMarker = addMarker(atom.coord, HOVER_COLOR);
+      hoverMarker = addMarker(modelPosition(atom), HOVER_COLOR);
     }
-    hoverMarker.position.fromArray(atom.coord);
+    modelPosition(atom, hoverMarker.position);
     hoverMarker.visible = true;
   } else if (hoverMarker) {
     hoverMarker.visible = false;
@@ -1285,21 +1571,30 @@ const HBOND_MATERIAL = new THREE.MeshBasicMaterial({ color: HBOND_COLOR });
 
 let hbondPairs = null; // [{key, a, b}] for the current scene; null until fetched
 const shownHbonds = new Set(); // keys of the pairs currently drawn
-let hbondDashes = null; // THREE.InstancedMesh, child of currentModel
+let hbondDashes = []; // THREE.InstancedMesh per object, child of its object's group
 let hbondLengths = []; // length of each drawn bond, Angstroms
 
+// PyMOL's bonds within each object. Bonds between two objects are left out:
+// PyMOL found them where the objects were in their files, and the page
+// moves objects. Between the two molecules being docked they are worked
+// out live instead (see "docking").
 async function loadHbondPairs() {
   if (hbondPairs) return hbondPairs;
   const epoch = sceneEpoch;
-  const url = staticManifest ? staticManifest.hbonds?.[sceneObjects.mol] : "/api/hbonds";
-  if (!url) {
-    hud.textContent = "H-bonds are not available in this build";
-    return [];
+  let rows;
+  if (staticManifest) {
+    if (!staticManifest.hbonds) {
+      hud.textContent = "H-bonds are not available in this build";
+      return [];
+    }
+    rows = await loadStaticPerObject((molecule) => staticManifest.hbonds[molecule]);
+  } else {
+    rows = (await (await fetch("/api/hbonds")).json()).pairs;
   }
-  const data = await (await fetch(url)).json();
   if (epoch !== sceneEpoch) return []; // the scene changed while this was in flight
   const atomByIndex = new Map(sceneAtoms.map((atom) => [`${atom.object}|${atom.index}`, atom]));
-  hbondPairs = (staticManifest ? data : data.pairs)
+  hbondPairs = rows
+    .filter(([objectA, , objectB]) => objectA === objectB)
     .map(([objectA, indexA, objectB, indexB, hydrogen]) => ({
       key: `${objectA}|${indexA}|${objectB}|${indexB}`,
       a: atomByIndex.get(`${objectA}|${indexA}`), // the donor, when a hydrogen is given
@@ -1321,44 +1616,55 @@ function hbondEnds(pair) {
   return [pair.a.coord, pair.b.coord];
 }
 
-function rebuildHbondDashes() {
-  if (hbondDashes) {
-    hbondDashes.parent?.remove(hbondDashes);
-    hbondDashes.dispose();
-    hbondDashes = null;
+// The transforms of the dashes of a dashed line from a to b (Vector3s),
+// appended to `matrices`. Dashes are centred on the line, so both ends look
+// the same.
+function dashMatrices(a, b, matrices) {
+  const length = a.distanceTo(b);
+  const direction = new THREE.Vector3().subVectors(b, a).normalize();
+  const turn = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction);
+  const size = new THREE.Vector3(1, HBOND_DASH, 1);
+  const count = Math.max(1, Math.round(length / (2 * HBOND_DASH)));
+  const first = (length - (2 * count - 1) * HBOND_DASH) / 2 + HBOND_DASH / 2;
+  for (let i = 0; i < count; i++) {
+    const centre = a.clone().addScaledVector(direction, first + 2 * i * HBOND_DASH);
+    matrices.push(new THREE.Matrix4().compose(centre, turn, size));
   }
+  return length;
+}
+
+// Each object's bonds are drawn in its own frame, as a child of its group,
+// so they move with it at no cost.
+function rebuildHbondDashes() {
+  for (const dashes of hbondDashes) {
+    dashes.parent?.remove(dashes);
+    dashes.dispose();
+  }
+  hbondDashes = [];
+  hbondLengths = [];
   const pairs = (hbondPairs || []).filter((pair) => shownHbonds.has(pair.key));
   if (!currentModel || pairs.length === 0) return;
-  const matrices = [];
-  const up = new THREE.Vector3(0, 1, 0);
-  const a = new THREE.Vector3();
-  const b = new THREE.Vector3();
-  const direction = new THREE.Vector3();
-  const turn = new THREE.Quaternion();
-  const size = new THREE.Vector3(1, HBOND_DASH, 1);
-  hbondLengths = [];
+  const byObject = new Map();
   for (const pair of pairs) {
-    const [from, to] = hbondEnds(pair);
-    a.fromArray(from);
-    b.fromArray(to);
-    const length = a.distanceTo(b);
-    hbondLengths.push(length);
-    direction.subVectors(b, a).normalize();
-    turn.setFromUnitVectors(up, direction);
-    // dashes centred on the bond, so both ends look the same
-    const count = Math.max(1, Math.round(length / (2 * HBOND_DASH)));
-    const first = (length - (2 * count - 1) * HBOND_DASH) / 2 + HBOND_DASH / 2;
-    for (let i = 0; i < count; i++) {
-      const centre = a.clone().addScaledVector(direction, first + 2 * i * HBOND_DASH);
-      matrices.push(new THREE.Matrix4().compose(centre, turn, size));
-    }
+    if (!byObject.has(pair.a.object)) byObject.set(pair.a.object, []);
+    byObject.get(pair.a.object).push(pair);
   }
-  hbondDashes = new THREE.InstancedMesh(HBOND_GEOMETRY, HBOND_MATERIAL, matrices.length);
-  matrices.forEach((matrix, i) => hbondDashes.setMatrixAt(i, matrix));
-  hbondDashes.name = "hbonds";
-  hbondDashes.frustumCulled = false;
-  hbondDashes.raycast = () => {};
-  currentModel.add(hbondDashes);
+  for (const [object, objectPairs] of byObject) {
+    const root = objectRoots.get(object);
+    if (!root) continue;
+    const matrices = [];
+    for (const pair of objectPairs) {
+      const [from, to] = hbondEnds(pair);
+      hbondLengths.push(dashMatrices(new THREE.Vector3().fromArray(from), new THREE.Vector3().fromArray(to), matrices));
+    }
+    const dashes = new THREE.InstancedMesh(HBOND_GEOMETRY, HBOND_MATERIAL, matrices.length);
+    matrices.forEach((matrix, i) => dashes.setMatrixAt(i, matrix));
+    dashes.name = `hbonds-${object}`;
+    dashes.frustumCulled = false;
+    dashes.raycast = () => {};
+    root.add(dashes);
+    hbondDashes.push(dashes);
+  }
 }
 
 function syncHbondControl() {
@@ -1405,6 +1711,318 @@ hbondCheckbox.addEventListener("change", () => {
   setHbondsShown(targetResidues(), hbondCheckbox.checked);
 });
 
+// --- docking: contacts between molecule 1 and molecule 2, live ---
+//
+// Whenever either molecule moves, every heavy atom of molecule 2 is checked
+// against the atoms of molecule 1 near it, in the browser (so it works the
+// same in the static build). Two kinds of pair are reported:
+//
+// - polar contacts: an N or O of one molecule within 3.5 Å of an N or O of
+//   the other. These are candidate hydrogen bonds and salt bridges, by
+//   distance only -- the same cutoff idea as PyMOL's polar contacts, without
+//   its angle test, since most hydrogens are not modelled.
+// - clashes: two atoms whose van der Waals spheres overlap by 0.6 Å or more,
+//   the cutoff UCSF Chimera uses. An N/O pair is allowed 0.4 Å more, as a
+//   hydrogen bond brings the two atoms closer than their radii.
+//
+// Waters, hydrogens and metal ions are left out. Where both molecules are
+// halves of one PDB entry (fixtures named <entry>_<part>, sharing the
+// entry's coordinate frame), the root-mean-square deviation (RMSD) of the
+// smaller one from its place in the entry is reported too.
+
+const DOCK_POLAR_MAX = 3.5; // Angstroms, N/O to N/O
+const DOCK_CONTACT_MAX = 4.0; // Angstroms, heavy atom to heavy atom
+const CLASH_OVERLAP = 0.6; // Angstroms of van der Waals overlap
+const POLAR_CLASH_OVERLAP = 1.0; // the same, for an N/O pair
+const POLAR_ELEMENTS = new Set(["N", "O"]);
+const METAL_ELEMENTS = new Set([
+  "LI", "NA", "K", "MG", "CA", "MN", "FE", "CO", "NI", "CU", "ZN", "CD", "HG", "SR", "BA",
+]);
+const DOCK_POLAR_COLOR = 0x4dff88;
+const CLASH_COLOR = 0xff3344;
+const CLASH_RADIUS = 0.12; // Angstroms
+const DOCK_CAPACITY = 4096; // instances of each kind drawn at most
+const DOCK_LABEL_WIDTH = 640; // pixels: the readout is longer than a measurement
+
+let dockContacts = true; // check and draw contacts between molecules 1 and 2
+let dockAtomCache = new Map(); // object name -> {atoms, grid}: its atoms that take part
+let dockVisuals = null; // {group, polar, clashes, label}, child of currentModel
+let dockReport = null; // the latest result of analyzeDocking, or null
+let posesDirty = true; // a pose changed since the measurements and contacts were updated
+let knownObjects = new Set(); // object names as of the last change of objects
+let dockMenuRedrawAt = 0;
+let dockMenuText = ""; // the readout as last drawn on the menu board
+const dockHud = document.getElementById("dock-hud");
+
+function posesChanged() {
+  posesDirty = true;
+}
+
+function atomRadius(atom) {
+  return VDW_RADIUS[atom.element] || VDW_DEFAULT;
+}
+
+function dockAtoms(object) {
+  if (!dockAtomCache.has(object)) {
+    const atoms = sceneAtoms.filter(
+      (atom) =>
+        atom.object === object &&
+        atom.element !== "H" &&
+        !WATER_NAMES.has(atom.resn) &&
+        !METAL_ELEMENTS.has(String(atom.element).toUpperCase()),
+    );
+    dockAtomCache.set(object, { atoms, grid: buildAtomGrid(atoms) });
+  }
+  return dockAtomCache.get(object);
+}
+
+// The name shown for an object: its molecule, or for a second copy of one
+// molecule the object's own name ("1crn_2").
+function objectLabel(name) {
+  return name === "mol" ? sceneObjects.mol ?? name : name;
+}
+
+// Two halves of one PDB entry: their files share the entry's frame.
+function sharedFrame(nameA, nameB) {
+  const a = sceneObjects[nameA];
+  const b = sceneObjects[nameB];
+  if (!a || !b || a === b || !a.includes("_") || !b.includes("_")) return false;
+  return a.slice(0, a.indexOf("_")) === b.slice(0, b.indexOf("_"));
+}
+
+function validPair() {
+  const [a, b] = dockPair;
+  return Boolean(a && b && a !== b && objectRoots.has(a) && objectRoots.has(b));
+}
+
+function analyzeDocking() {
+  if (!validPair()) return null;
+  const [nameA, nameB] = dockPair;
+  const A = dockAtoms(nameA);
+  const B = dockAtoms(nameB);
+  // molecule 2's file frame -> molecule 1's file frame
+  const bToA = objectRoots.get(nameA).matrix.clone().invert().multiply(objectRoots.get(nameB).matrix);
+  const point = new THREE.Vector3();
+  const polar = [];
+  const clashes = [];
+  let contacts = 0;
+  for (const atomB of B.atoms) {
+    point.fromArray(atomB.coord).applyMatrix4(bToA);
+    const polarB = POLAR_ELEMENTS.has(atomB.element);
+    // the grid's cells are 4 A, so the neighbouring cells hold every atom within 4 A
+    visitNearbyAtoms(A.grid, point.x, point.y, point.z, 1, (atomA, dist2) => {
+      if (dist2 > DOCK_CONTACT_MAX * DOCK_CONTACT_MAX) return;
+      contacts += 1;
+      const distance = Math.sqrt(dist2);
+      const isPolar = polarB && POLAR_ELEMENTS.has(atomA.element);
+      const overlap = atomRadius(atomA) + atomRadius(atomB) - distance;
+      if (overlap >= (isPolar ? POLAR_CLASH_OVERLAP : CLASH_OVERLAP)) {
+        clashes.push({ a: atomA, b: atomB, overlap });
+      } else if (isPolar && distance <= DOCK_POLAR_MAX) {
+        polar.push({ a: atomA, b: atomB, distance });
+      }
+    });
+  }
+  let rmsd = null;
+  if (sharedFrame(nameA, nameB)) {
+    // the smaller molecule, seen from the other, against its place in the entry
+    const [moved, matrix] =
+      B.atoms.length <= A.atoms.length ? [B.atoms, bToA] : [A.atoms, bToA.clone().invert()];
+    const original = new THREE.Vector3();
+    let sum = 0;
+    for (const atom of moved) {
+      sum += point.fromArray(atom.coord).applyMatrix4(matrix).distanceToSquared(original.fromArray(atom.coord));
+    }
+    rmsd = moved.length > 0 ? Math.sqrt(sum / moved.length) : null;
+  }
+  const worst = clashes.reduce((most, clash) => Math.max(most, clash.overlap), 0);
+  return { pair: [nameA, nameB], polar, clashes, worst, contacts, rmsd };
+}
+
+function dockText(report) {
+  if (!report) return "";
+  const parts = [
+    `${report.polar.length} polar contact${report.polar.length === 1 ? "" : "s"}`,
+    report.clashes.length === 0
+      ? "no clashes"
+      : `${report.clashes.length} clash${report.clashes.length === 1 ? "" : "es"} (worst ${report.worst.toFixed(1)} Å)`,
+  ];
+  if (report.rmsd !== null) parts.push(`RMSD ${report.rmsd.toFixed(2)} Å`);
+  return parts.join(" · ");
+}
+
+function ensureDockVisuals() {
+  if (dockVisuals && dockVisuals.group.parent === currentModel) return dockVisuals;
+  const group = new THREE.Group();
+  group.name = "docking";
+  const polar = new THREE.InstancedMesh(
+    HBOND_GEOMETRY,
+    new THREE.MeshBasicMaterial({ color: DOCK_POLAR_COLOR }),
+    DOCK_CAPACITY,
+  );
+  polar.name = "docking-polar";
+  // Clashes are usually buried inside the atoms that clash, so they are
+  // drawn through everything, as the measurement markers are.
+  const clashes = new THREE.InstancedMesh(
+    new THREE.CylinderGeometry(CLASH_RADIUS, CLASH_RADIUS, 1, 8, 1, false),
+    new THREE.MeshBasicMaterial({ color: CLASH_COLOR, depthTest: false, transparent: true, opacity: 0.9 }),
+    DOCK_CAPACITY,
+  );
+  clashes.name = "docking-clashes";
+  clashes.renderOrder = 997;
+  const label = makeLabel(DOCK_LABEL_WIDTH);
+  label.name = "docking-label";
+  for (const object of [polar, clashes]) {
+    object.count = 0;
+    object.frustumCulled = false;
+    object.raycast = () => {};
+    group.add(object);
+  }
+  group.add(label);
+  currentModel.add(group);
+  dockVisuals = { group, polar, clashes, label };
+  return dockVisuals;
+}
+
+function drawDocking(report) {
+  if (!currentModel) return;
+  if (!report || !dockContacts) {
+    if (dockVisuals) dockVisuals.group.visible = false;
+    return;
+  }
+  const visuals = ensureDockVisuals();
+  visuals.group.visible = true;
+  const a = new THREE.Vector3();
+  const b = new THREE.Vector3();
+  const matrices = [];
+  for (const pair of report.polar) {
+    dashMatrices(modelPosition(pair.a, a), modelPosition(pair.b, b), matrices);
+  }
+  visuals.polar.count = Math.min(matrices.length, DOCK_CAPACITY);
+  for (let i = 0; i < visuals.polar.count; i++) visuals.polar.setMatrixAt(i, matrices[i]);
+  visuals.polar.instanceMatrix.needsUpdate = true;
+  const rod = new THREE.Object3D();
+  visuals.clashes.count = Math.min(report.clashes.length, DOCK_CAPACITY);
+  for (let i = 0; i < visuals.clashes.count; i++) {
+    const clash = report.clashes[i];
+    placeRod(rod, modelPosition(clash.a, a), modelPosition(clash.b, b));
+    rod.updateMatrix();
+    visuals.clashes.setMatrixAt(i, rod.matrix);
+  }
+  visuals.clashes.instanceMatrix.needsUpdate = true;
+  // The readout floats above molecule 2, above as the viewer sees it.
+  const rootB = objectRoots.get(report.pair[1]);
+  const atomsB = dockAtoms(report.pair[1]).atoms;
+  const center = rootB.userData.center.clone().applyMatrix4(rootB.matrix);
+  let radius = 0;
+  for (const atom of atomsB) radius = Math.max(radius, modelPosition(atom, a).distanceTo(center));
+  currentModel.updateMatrixWorld(true);
+  const up = new THREE.Vector3(0, 1, 0).applyQuaternion(
+    currentModel.getWorldQuaternion(new THREE.Quaternion()).invert(),
+  );
+  visuals.label.position.copy(center).addScaledVector(up, radius + 3);
+  setLabelText(visuals.label, dockText(report));
+}
+
+// Once per frame at most: bring measurements and contacts in line with
+// the poses.
+function updateDocking(time) {
+  if (posesDirty) {
+    posesDirty = false;
+    updateMeasurementPositions();
+    dockReport = dockContacts ? analyzeDocking() : null;
+    drawDocking(dockReport);
+    dockHud.textContent = validPair() ? dockText(dockReport) || "contacts off" : "";
+  }
+  // The menu board is a large texture: redrawn for the readout ten times a
+  // second at most, and always once more after the last change.
+  const text = dockText(dockReport);
+  if (text !== dockMenuText && time - dockMenuRedrawAt > 100) {
+    dockMenuText = text;
+    dockMenuRedrawAt = time;
+    requestSequenceRedraw();
+  }
+}
+
+// After objects were added or removed: keep molecules 1 and 2 where they
+// still exist, and make a newly added object molecule 2. The first time a
+// second molecule appears, the hands take one each.
+function dockingObjectsChanged() {
+  const names = Object.keys(sceneObjects);
+  const added = names.filter((name) => !knownObjects.has(name));
+  const hadPair = knownObjects.size >= 2;
+  knownObjects = new Set(names);
+  if (names.length < 2) {
+    dockPair = [names[0] ?? null, null];
+    handMode = "together";
+  } else {
+    let [first, second] = dockPair.map((name) => (names.includes(name) ? name : null));
+    if (added.length > 0 && added[added.length - 1] !== first) second = added[added.length - 1];
+    if (!first || first === second) first = names.find((name) => name !== second);
+    if (!second || first === second) second = names.find((name) => name !== first);
+    dockPair = [first, second];
+    if (!hadPair) handMode = "each";
+  }
+  dockReport = null;
+  syncDockControls();
+}
+
+function setHandMode(mode) {
+  if (mode === handMode) return;
+  // let go of whatever the hands were holding under the old mode
+  controllers.forEach((controller) => onGrabEnd({ target: controller }));
+  handMode = mode;
+  syncDockControls();
+}
+
+function setDockMolecule(slot, name) {
+  if (!objectRoots.has(name)) return;
+  const pair = [...dockPair];
+  if (pair[1 - slot] === name) pair[1 - slot] = pair[slot]; // taking the other's molecule swaps them
+  pair[slot] = name;
+  dockPair = pair;
+  objectGrabs.clear();
+  posesChanged();
+  syncDockControls();
+}
+
+function swapDockPair() {
+  dockPair = [dockPair[1], dockPair[0]];
+  objectGrabs.clear();
+  posesChanged();
+  syncDockControls();
+}
+
+function setDockContacts(on) {
+  dockContacts = on;
+  posesChanged();
+  syncDockControls();
+}
+
+// Molecules 1 and 2 back where they were first placed.
+function resetDockPoses() {
+  for (const name of dockPair) {
+    const root = objectRoots.get(name);
+    if (root?.userData.startPose) setPose(root, root.userData.startPose);
+  }
+  objectGrabs.clear();
+  posesChanged();
+  scheduleHistoryCommit();
+}
+
+// Molecule 2 where the PDB entry has it, relative to molecule 1: the answer
+// to check a docking against.
+function crystalPose() {
+  if (!validPair() || !sharedFrame(...dockPair)) {
+    hud.textContent = "the crystal pose is known only for two parts of one PDB entry";
+    return;
+  }
+  setPose(objectRoots.get(dockPair[1]), objectRoots.get(dockPair[0]).matrix);
+  objectGrabs.clear();
+  posesChanged();
+  scheduleHistoryCommit();
+}
+
 // --- residue selection: by pointing, and by sequence ---
 //
 // The whole feature runs on an atom table held in the browser (the same
@@ -1435,7 +2053,7 @@ let sequenceResidues = []; // the ones shown in the sequence, in display order
 let sequenceChains = []; // [{key, object, chain, residues}]
 let expandedChains = new Set(); // keys of the chains whose sequence is unfolded in the menu
 const selectedKeys = new Set();
-let selectionMarkers = null; // THREE.InstancedMesh, child of currentModel
+let selectionMarkers = []; // THREE.InstancedMesh per object, child of its object's group
 
 function residueKey(atom) {
   return `${atom.object}|${atom.chain}|${atom.resi}`;
@@ -1496,7 +2114,8 @@ function setSceneAtoms(atoms, objects) {
   );
   const objectsChanged = JSON.stringify(objects) !== JSON.stringify(sceneObjects);
   sceneAtoms = atoms;
-  atomGrids = null;
+  atomGrids = new Map();
+  dockAtomCache = new Map();
   buildResidues();
   const isStale = (key) => {
     const objectName = key.split("|")[0];
@@ -1583,32 +2202,36 @@ const SELECTION_MARKER_MATERIAL = new THREE.MeshBasicMaterial({
 });
 
 function rebuildSelectionMarkers() {
-  if (selectionMarkers) {
-    selectionMarkers.parent?.remove(selectionMarkers);
-    selectionMarkers.dispose();
-    selectionMarkers = null;
+  for (const markers of selectionMarkers) {
+    markers.parent?.remove(markers);
+    markers.dispose();
   }
+  selectionMarkers = [];
   if (!currentModel) return;
-  const atoms = selectedResidues().flatMap((residue) => residue.atoms);
-  if (atoms.length === 0) return;
-  // Atom coordinates are the model's own local frame (see click-to-measure),
-  // so as a child of the model the markers follow every grab, zoom and reset.
-  selectionMarkers = new THREE.InstancedMesh(
-    SELECTION_MARKER_GEOMETRY,
-    SELECTION_MARKER_MATERIAL,
-    atoms.length,
-  );
-  const matrix = new THREE.Matrix4();
-  atoms.forEach((atom, i) => {
-    selectionMarkers.setMatrixAt(i, matrix.makeTranslation(atom.coord[0], atom.coord[1], atom.coord[2]));
-  });
-  selectionMarkers.name = "selection";
-  selectionMarkers.renderOrder = 998;
-  selectionMarkers.frustumCulled = false;
-  // Markers must not catch the pointing ray, or picks would land on them
-  // instead of on the molecule behind.
-  selectionMarkers.raycast = () => {};
-  currentModel.add(selectionMarkers);
+  const byObject = new Map();
+  for (const residue of selectedResidues()) {
+    if (!byObject.has(residue.object)) byObject.set(residue.object, []);
+    byObject.get(residue.object).push(...residue.atoms);
+  }
+  // Atom coordinates are the object's own frame, so as a child of its group
+  // the markers follow every grab, zoom, reset and move of the molecule.
+  for (const [object, atoms] of byObject) {
+    const root = objectRoots.get(object);
+    if (!root) continue;
+    const markers = new THREE.InstancedMesh(SELECTION_MARKER_GEOMETRY, SELECTION_MARKER_MATERIAL, atoms.length);
+    const matrix = new THREE.Matrix4();
+    atoms.forEach((atom, i) => {
+      markers.setMatrixAt(i, matrix.makeTranslation(atom.coord[0], atom.coord[1], atom.coord[2]));
+    });
+    markers.name = `selection-${object}`;
+    markers.renderOrder = 998;
+    markers.frustumCulled = false;
+    // Markers must not catch the pointing ray, or picks would land on them
+    // instead of on the molecule behind.
+    markers.raycast = () => {};
+    root.add(markers);
+    selectionMarkers.push(markers);
+  }
 }
 
 function selectionChanged() {
@@ -1646,15 +2269,7 @@ function invertSelection() {
 // Point is in the model's local frame (Angstroms). Toggles the residue that
 // owns the nearest atom and returns it.
 function selectLocalPoint(x, y, z) {
-  let best = null;
-  let bestDist = Infinity;
-  for (const atom of sceneAtoms) {
-    const dist = (atom.coord[0] - x) ** 2 + (atom.coord[1] - y) ** 2 + (atom.coord[2] - z) ** 2;
-    if (dist < bestDist) {
-      best = atom;
-      bestDist = dist;
-    }
-  }
+  const best = nearestAtomInModel(new THREE.Vector3(x, y, z));
   if (!best) return null;
   const residue = residueByKey.get(residueKey(best));
   setResiduesSelected([residue], !selectedKeys.has(residue.key));
@@ -1909,6 +2524,10 @@ function captureState() {
       kind: m.kind,
       atoms: m.atoms.map((atom) => `${atom.object}|${atom.index}`),
     })),
+    // where each molecule has been moved to (rounded: float noise is not a change)
+    poses: Object.fromEntries(
+      Array.from(objectRoots, ([name, root]) => [name, root.matrix.toArray().map((v) => Number(v.toFixed(5)))]),
+    ),
   };
 }
 
@@ -1932,6 +2551,12 @@ function restoreState(state) {
   activeGroup = groups.find((group) => group.name === state.activeGroup) || null;
   refill(shownHbonds, state.hbonds);
   refill(hydrogenKeys, state.hydrogens || []);
+  for (const [name, pose] of Object.entries(state.poses || {})) {
+    const root = objectRoots.get(name);
+    if (root) setPose(root, new THREE.Matrix4().fromArray(pose));
+  }
+  objectGrabs.clear(); // a hand still holding a molecule would drag it straight back
+  posesChanged();
   hydrogenCheckbox.checked = hydrogenKeys.size > 0;
   hydrogenCheckbox.indeterminate = hydrogenKeys.size > 0 && hydrogenKeys.size < allResidues.length;
 
@@ -1940,11 +2565,12 @@ function restoreState(state) {
   );
   clearMeasurements();
   for (const saved of state.measurements) {
+    // (the poses are restored above, so the markers land on the atoms)
     const atoms = saved.atoms.map((id) => atomByIndex.get(id));
     if (atoms.some((atom) => !atom)) continue;
     completeMeasurement(
       saved.kind,
-      atoms.map((atom) => ({ atom, marker: addMarker(atom.coord, DONE_COLOR) })),
+      atoms.map((atom) => ({ atom, marker: addMarker(modelPosition(atom), DONE_COLOR) })),
     );
   }
 
@@ -2058,10 +2684,17 @@ const SEQ_ROW_SELECT = 148; // shared with the pointer tool
 const SEQ_ROW_COLOR = 184;
 const SEQ_ROW_OPACITY = 220;
 const SEQ_ROW_GROUPS = 256;
+const SEQ_ROW_OBJECTS = 292;
+// these three only with two or more objects loaded
+const SEQ_ROW_HANDS = 328;
+const SEQ_ROW_PAIR = 364;
+const SEQ_ROW_DOCK = 400; // the contacts readout
 const SEQ_ROW_HEIGHT = 30;
 const SEQ_ROW_LABEL = 70; // width of the row labels
 const SEQ_BUTTON_GAP = 6;
-const SEQ_HEADER = 298; // where the sequence starts
+// where the sequence starts, with one object and with several
+const SEQ_HEADER_SINGLE = 334;
+const SEQ_HEADER_DOCKING = 434;
 const SEQ_CHAIN_HEADER = 26; // height of a chain's fold/unfold bar
 // No scrolling in VR, so long sequences get more (smaller) letters per row
 // until the whole thing fits on one board.
@@ -2086,7 +2719,7 @@ seqPanel.name = "sequence-panel";
 seqPanel.visible = false;
 scene.add(seqPanel);
 
-let seqLayout = { height: SEQ_HEADER + SEQ_PAD, cellW: 0, cellH: 0, rowLabels: [], ticks: [] };
+let seqLayout = { height: SEQ_HEADER_SINGLE + SEQ_PAD, cellW: 0, cellH: 0, rowLabels: [], ticks: [] };
 let seqItems = []; // hit targets: {x, y, w, h, residue} or {x, y, w, h, action: {kind, rep, label}}
 let seqHover = null;
 let seqDrag = null; // {source, add, lastIndex} while a sweep is in progress
@@ -2104,13 +2737,13 @@ function layoutSequenceWith(columns) {
   const menu = menuButtons();
   const items = menu.items;
   const ticks = [];
-  let y = SEQ_HEADER;
+  let y = menu.header;
   for (const chain of sequenceChains) {
     // Each chain has a bar that folds its sequence away or unfolds it, and
     // a button that selects the whole chain.
     const expanded = expandedChains.has(chain.key);
     const name = chain.chain || "-";
-    const title = multipleObjects ? `${chain.object}, chain ${name}` : `chain ${name}`;
+    const title = multipleObjects ? `${objectLabel(chain.object)}, chain ${name}` : `chain ${name}`;
     const count = chain.residues.length;
     items.push({
       x: SEQ_PAD,
@@ -2151,7 +2784,7 @@ function layoutSequenceWith(columns) {
     y += tickSize + cellH + 10;
   }
   return {
-    layout: { height: y + SEQ_PAD, cellW, cellH, tickSize, rowLabels: menu.labels, ticks },
+    layout: { height: y + SEQ_PAD, cellW, cellH, tickSize, rowLabels: menu.labels, ticks, docking: menu.docking },
     items,
   };
 }
@@ -2237,7 +2870,58 @@ function menuButtons() {
       (group) => ({ kind: "recallGroup", group, label: group.name }),
     ));
   }
-  return { items, labels };
+
+  // Loading another molecule from inside the headset: step through the
+  // list with < and >, then add it.
+  rowLabel("objects", SEQ_ROW_OBJECTS);
+  const candidate = addObjectSelect.value;
+  x = place(left, SEQ_ROW_OBJECTS, 32, [{ kind: "candidate", step: -1, label: "<" }]);
+  x = place(x, SEQ_ROW_OBJECTS, 250, [{ kind: "addObject", label: `add ${candidate}` }]);
+  x = place(x, SEQ_ROW_OBJECTS, 32, [{ kind: "candidate", step: 1, label: ">" }]);
+  const names = Object.keys(sceneObjects);
+  const docking = names.length >= 2;
+  const removable = names.filter((name) => name !== "mol");
+  if (removable.length > 0) {
+    const width = Math.min(200, (right - x - 14 + SEQ_BUTTON_GAP) / removable.length - SEQ_BUTTON_GAP);
+    place(x + 14, SEQ_ROW_OBJECTS, width, removable.map(
+      (name) => ({ kind: "removeObject", name, label: `remove ${objectLabel(name)}` }),
+    ));
+  }
+  if (!docking) return { items, labels, header: SEQ_HEADER_SINGLE, docking: false };
+
+  rowLabel("hands", SEQ_ROW_HANDS);
+  x = place(left, SEQ_ROW_HANDS, 110, [
+    { kind: "handMode", mode: "together", label: "together" },
+    { kind: "handMode", mode: "each", label: "1 + 2" },
+    { kind: "swapPair", label: "swap 1/2" },
+    { kind: "dockContacts", label: "contacts" },
+    { kind: "startPose", label: "start pose" },
+  ]);
+  if (validPair() && sharedFrame(...dockPair)) {
+    place(x, SEQ_ROW_HANDS, right - x, [{ kind: "crystalPose", label: "crystal pose" }]);
+  }
+
+  // which molecule each hand moves
+  const pairWidth = Math.min(
+    170,
+    (right - left - 2 * 70 - 14 + SEQ_BUTTON_GAP) / (2 * names.length) - SEQ_BUTTON_GAP,
+  );
+  rowLabel("1 left", SEQ_ROW_PAIR);
+  x = place(left, SEQ_ROW_PAIR, pairWidth, names.map(
+    (name) => ({ kind: "pairSet", slot: 0, name, label: objectLabel(name) }),
+  ));
+  rowLabel("2 right", SEQ_ROW_PAIR, x + 14);
+  place(x + 14 + 70, SEQ_ROW_PAIR, pairWidth, names.map(
+    (name) => ({ kind: "pairSet", slot: 1, name, label: objectLabel(name) }),
+  ));
+  return { items, labels, header: SEQ_HEADER_DOCKING, docking: true };
+}
+
+function stepCandidate(step) {
+  const count = addObjectSelect.options.length;
+  if (count === 0) return;
+  addObjectSelect.selectedIndex = (addObjectSelect.selectedIndex + step + count) % count;
+  layoutSequence(); // the "add" button names the molecule
 }
 
 function describeTarget() {
@@ -2297,6 +2981,26 @@ function describeAction(action) {
       return "select every residue";
     case "invert":
       return "swap selected and unselected";
+    case "candidate":
+      return "choose the molecule to add";
+    case "addObject":
+      return `load ${addObjectSelect.value} next to what is loaded`;
+    case "removeObject":
+      return `remove ${objectLabel(action.name)}`;
+    case "handMode":
+      return action.mode === "together"
+        ? "grip: grab and move everything together, two hands to scale"
+        : "grip: the left hand moves molecule 1, the right hand molecule 2";
+    case "swapPair":
+      return "swap molecules 1 and 2 between the hands";
+    case "dockContacts":
+      return `${dockContacts ? "hide" : "show"} polar contacts (green) and clashes (red) between 1 and 2`;
+    case "startPose":
+      return "put molecules 1 and 2 back where they were placed";
+    case "crystalPose":
+      return "put molecule 2 where the PDB entry has it, relative to 1";
+    case "pairSet":
+      return `make ${objectLabel(action.name)} molecule ${action.slot + 1} (${action.slot ? "right" : "left"} hand)`;
     default:
       return "clear the selection";
   }
@@ -2376,6 +3080,33 @@ function runMenuAction(action) {
     case "invert":
       invertSelection();
       break;
+    case "candidate":
+      stepCandidate(action.step);
+      break;
+    case "addObject":
+      addObject();
+      break;
+    case "removeObject":
+      removeObject(action.name);
+      break;
+    case "handMode":
+      setHandMode(action.mode);
+      break;
+    case "swapPair":
+      swapDockPair();
+      break;
+    case "dockContacts":
+      setDockContacts(!dockContacts);
+      break;
+    case "startPose":
+      resetDockPoses();
+      break;
+    case "crystalPose":
+      crystalPose();
+      break;
+    case "pairSet":
+      setDockMolecule(action.slot, action.name);
+      break;
     default:
       clearSelection();
   }
@@ -2440,16 +3171,34 @@ function drawSequence() {
     ctx.fillStyle = "#ffcc66";
     ctx.fillText("Hand tracking is not supported -- pick up the controllers to point, select and grab.", SEQ_PAD, 56);
   } else {
+    const grip = handMode === "each" ? "grip: left moves 1, right moves 2" : "grip: grab";
     ctx.fillText(
-      "trigger: use the tool on the molecule, press a button or residue here | grip: grab | stick: zoom | A: menu | B: undo",
+      `trigger: use the tool on the molecule, press a button or residue here | ${grip} | stick: zoom | A: menu | B: undo`,
       SEQ_PAD,
       56,
+      SEQ_WIDTH - 2 * SEQ_PAD,
     );
   }
 
   ctx.font = "16px monospace";
   ctx.fillStyle = "#c8d0ee";
   for (const label of seqLayout.rowLabels) ctx.fillText(label.text, label.x, label.y);
+  if (seqLayout.docking) {
+    const held = Array.from(objectGrabs.values(), (grab) => objectLabel(grab.name));
+    const readout = !validPair()
+      ? "choose two different molecules as 1 and 2"
+      : dockContacts
+        ? dockText(dockReport) || "checking contacts ..."
+        : "contacts off";
+    ctx.fillStyle = dockReport?.clashes.length ? "#ff8899" : "#9dffb8";
+    ctx.fillText(
+      `${readout}${held.length ? `   (holding ${held.join(", ")})` : ""}`,
+      SEQ_PAD,
+      SEQ_ROW_DOCK + SEQ_ROW_HEIGHT / 2 + 1,
+      SEQ_WIDTH - 2 * SEQ_PAD,
+    );
+    ctx.fillStyle = "#c8d0ee";
+  }
   const target = targetResidues();
 
   ctx.font = `${seqLayout.tickSize}px monospace`;
@@ -2482,7 +3231,10 @@ function drawSequence() {
         (action.kind === "scheme" && target.some((r) => schemeOfKey(r.key) === action.scheme)) ||
         (action.kind === "opacity" &&
           target.some((r) => (residueOpacity.get(r.key) ?? 0) === action.level)) ||
-        (action.kind === "recallGroup" && action.group === activeGroup);
+        (action.kind === "recallGroup" && action.group === activeGroup) ||
+        (action.kind === "handMode" && action.mode === handMode) ||
+        (action.kind === "dockContacts" && dockContacts) ||
+        (action.kind === "pairSet" && dockPair[action.slot] === action.name);
       const chainBar = action.kind === "toggleChain";
       const unavailable = (action.kind === "undo" && !canUndo()) || (action.kind === "redo" && !canRedo());
       ctx.fillStyle = item === seqHover ? "#5a6a9a" : lit ? "#2f7d5b" : chainBar ? "#1b2444" : "#2a3558";
@@ -2715,12 +3467,14 @@ renderer.setAnimationLoop((time) => {
   lastFrameTime = time;
   controls.update();
   updateTwoHandGrab();
+  updateObjectGrabs();
   const session = renderer.xr.getSession();
   if (session) {
     zoomModel(stickZoomFactor(thumbstickY(session), dt));
     pollMenuButtons(session);
     placePanelOnEnteringVr();
   }
+  updateDocking(time);
   updatePanelPointers();
   updateToolHover();
   updateLabelScales();
@@ -2777,7 +3531,7 @@ window.vrPymolDebug = {
     const ordinal = residueByKey.get(key).ordinal;
     const found = new Set();
     const color = new THREE.Color();
-    for (const part of layers.get(`${rep}|${schemeOfKey(key)}`)?.parts ?? []) {
+    for (const part of layers.get(`${objectOfKey(key)}|${rep}|${schemeOfKey(key)}`)?.parts ?? []) {
       const attribute = part.object.geometry.attributes.color;
       for (let v = 0; v < part.vertexOwner.length; v++) {
         if (part.vertexOwner[v] !== ordinal) continue;
@@ -2818,7 +3572,12 @@ window.vrPymolDebug = {
       (it) =>
         it.action &&
         it.action.kind === kind &&
-        (it.action.rep ?? it.action.tool ?? it.action.chain?.key ?? it.action.group?.name) === rep,
+        (it.action.rep ??
+          it.action.tool ??
+          it.action.chain?.key ??
+          it.action.group?.name ??
+          it.action.mode ??
+          (it.action.slot !== undefined ? `${it.action.slot}|${it.action.name}` : it.action.name)) === rep,
     );
     const u = (item.x + item.w / 2) / SEQ_WIDTH;
     const v = (item.y + item.h / 2) / seqLayout.height;
@@ -2833,7 +3592,7 @@ window.vrPymolDebug = {
     return Array.from(selectedKeys);
   },
   get selectionMarkerCount() {
-    return selectionMarkers ? selectionMarkers.count : 0;
+    return selectionMarkers.reduce((sum, markers) => sum + markers.count, 0);
   },
   // one string of one-letter codes per chain, as the sequence window shows it
   get sequence() {
@@ -2868,7 +3627,7 @@ window.vrPymolDebug = {
   // Deterministic measurement testing without raycasts: feed the active
   // measuring tool the atom nearest a point given in real atom coordinates.
   pickLocalPoint(x, y, z) {
-    const atom = nearestAtom(getAtomGrids().all, x, y, z);
+    const atom = nearestAtomInModel(new THREE.Vector3(x, y, z));
     if (!atom) return { ok: false, error: "no atoms loaded" };
     addPick(atom);
     return { ok: true, ...atom };
@@ -2912,8 +3671,8 @@ window.vrPymolDebug = {
     return {
       pairs: hbondPairs ? hbondPairs.length : null,
       shown: shownHbonds.size,
-      dashes: hbondDashes ? hbondDashes.count : 0,
-      lengths: hbondDashes ? hbondLengths.map((length) => Number(length.toFixed(2))) : [],
+      dashes: hbondDashes.reduce((sum, dashes) => sum + dashes.count, 0),
+      lengths: hbondLengths.map((length) => Number(length.toFixed(2))),
       shownPairs: (hbondPairs || [])
         .filter((pair) => shownHbonds.has(pair.key))
         .map((pair) => [describeAtom(pair.a), describeAtom(pair.b)]),
@@ -2922,6 +3681,77 @@ window.vrPymolDebug = {
   addObject,
   removeObject,
   refreshObjects,
+  // --- docking ---
+  get objects() {
+    return { ...sceneObjects };
+  },
+  get loading() {
+    return sceneChangePending || sceneRequestInFlight || anyLayerLoading();
+  },
+  // the point an object turns about (its bounding-box centre), in the model's frame
+  objectCenter(name) {
+    const root = objectRoots.get(name);
+    return root.userData.center.clone().applyMatrix4(root.matrix).toArray();
+  },
+  // an object's pose: its 4x4 matrix in the model's frame, column-major
+  pose: (name) => objectRoots.get(name)?.matrix.toArray() ?? null,
+  // where an atom is in the model's frame
+  atomPosition(object, index) {
+    const atom = sceneAtoms.find((a) => a.object === object && a.index === index);
+    return atom ? modelPosition(atom).toArray() : null;
+  },
+  // Move an object as a hand would: its centre shifted by `shift` and the
+  // object turned by `angle` degrees about `axis` through its centre, both
+  // in the model's frame (Angstroms).
+  moveObject(name, shift, axis = [0, 1, 0], angle = 0) {
+    const root = objectRoots.get(name);
+    const turn = new THREE.Quaternion().setFromAxisAngle(
+      new THREE.Vector3(...axis).normalize(),
+      THREE.MathUtils.degToRad(angle),
+    );
+    moveObject(root, root.position.clone(), root.quaternion.clone(), new THREE.Vector3(...shift), turn);
+    posesChanged();
+    scheduleHistoryCommit();
+  },
+  setControllerHand(i, handedness) {
+    controllers[i].userData.handedness = handedness;
+  },
+  // one frame of the animation loop's work, for tests that move controllers
+  frame() {
+    controllers.forEach((controller) => controller.updateMatrixWorld(true));
+    updateTwoHandGrab();
+    updateObjectGrabs();
+    updateDocking(performance.now());
+  },
+  setHandMode,
+  get handMode() {
+    return handMode;
+  },
+  setDockMolecule,
+  swapDockPair,
+  setDockContacts,
+  resetDockPoses,
+  crystalPose,
+  get dockPair() {
+    return [...dockPair];
+  },
+  get objectGrabs() {
+    return Array.from(objectGrabs, ([controller, grab]) => [controllers.indexOf(controller), grab.name]);
+  },
+  get dock() {
+    updateDocking(performance.now());
+    if (!dockReport) return null;
+    return {
+      polar: dockReport.polar.map((p) => [describeAtom(p.a), describeAtom(p.b), Number(p.distance.toFixed(2))]),
+      clashes: dockReport.clashes.map((c) => [describeAtom(c.a), describeAtom(c.b), Number(c.overlap.toFixed(2))]),
+      contacts: dockReport.contacts,
+      rmsd: dockReport.rmsd === null ? null : Number(dockReport.rmsd.toFixed(3)),
+      text: dockText(dockReport),
+      drawn: dockVisuals?.group.visible
+        ? { polarDashes: dockVisuals.polar.count, clashRods: dockVisuals.clashes.count }
+        : null,
+    };
+  },
 };
 
 const moleculeSelect = document.getElementById("molecule-select");
@@ -3063,7 +3893,45 @@ async function refreshObjects() {
   if (data.ok) applyObjectsAndFrame(data);
 }
 
+// The static build has no server to keep the list of objects, so the page
+// keeps it, naming objects the way the server does: the first is "mol",
+// others are named after their molecule, with _2, _3 ... for repeats.
+let staticObjects = {}; // object name -> molecule
+const staticFileCache = new Map(); // url -> promise of its parsed JSON
+
+function staticObjectList() {
+  return Object.entries(staticObjects).map(([name, molecule]) => ({ name, molecule }));
+}
+
+// A baked per-molecule file (atoms, hydrogens, H-bonds; written with the
+// molecule as object "mol"), loaded for every object and relabelled with
+// that object's name.
+async function loadStaticPerObject(urlOf, objects = sceneObjects) {
+  const lists = await Promise.all(
+    Object.entries(objects).map(async ([name, molecule]) => {
+      const url = urlOf(molecule);
+      if (!url) return [];
+      if (!staticFileCache.has(url)) staticFileCache.set(url, fetch(url).then((r) => r.json()));
+      const rows = await staticFileCache.get(url);
+      return rows.map((row) =>
+        Array.isArray(row) ? [name, row[1], name, row[3], row[4]] : { ...row, object: name },
+      );
+    }),
+  );
+  return lists.flat();
+}
+
 async function addObject() {
+  if (staticManifest) {
+    const molecule = addObjectSelect.value;
+    const base = molecule.replace(/[^A-Za-z0-9_]/g, "_") || "obj";
+    let name = base;
+    for (let n = 2; name in staticObjects; n++) name = `${base}_${n}`;
+    staticObjects[name] = molecule;
+    renderObjectList(staticObjectList());
+    await syncScene();
+    return;
+  }
   setControlsBusy(true);
   hud.textContent = `adding ${addObjectSelect.value} ...`;
   try {
@@ -3085,6 +3953,13 @@ async function addObject() {
 }
 
 async function removeObject(name) {
+  if (staticManifest) {
+    if (name === "mol" || !(name in staticObjects)) return;
+    delete staticObjects[name];
+    renderObjectList(staticObjectList());
+    await syncScene();
+    return;
+  }
   setControlsBusy(true);
   hud.textContent = `removing ${name} ...`;
   try {
@@ -3102,6 +3977,116 @@ async function removeObject(name) {
 }
 
 addObjectButton.addEventListener("click", addObject);
+addObjectSelect.addEventListener("change", layoutSequence); // the menu's "add" button names it
+
+// --- docking controls in the side panel ---
+
+const dockSection = document.getElementById("dock-section");
+const handModeSelect = document.getElementById("hand-mode");
+const dockSelects = [document.getElementById("dock-first"), document.getElementById("dock-second")];
+const dockContactsCheckbox = document.getElementById("dock-contacts");
+const dockCrystalButton = document.getElementById("dock-crystal");
+
+function syncDockControls() {
+  const names = Object.keys(sceneObjects);
+  dockSection.hidden = names.length < 2;
+  handModeSelect.value = handMode;
+  dockSelects.forEach((select, slot) => {
+    select.innerHTML = "";
+    for (const name of names) select.add(new Option(objectLabel(name), name));
+    select.value = dockPair[slot] ?? "";
+  });
+  dockContactsCheckbox.checked = dockContacts;
+  dockCrystalButton.disabled = !(validPair() && sharedFrame(...dockPair));
+  layoutSequence(); // the menu's docking rows
+}
+
+handModeSelect.addEventListener("change", () => setHandMode(handModeSelect.value));
+dockSelects.forEach((select, slot) => {
+  select.addEventListener("change", () => setDockMolecule(slot, select.value));
+});
+dockContactsCheckbox.addEventListener("change", () => setDockContacts(dockContactsCheckbox.checked));
+document.getElementById("dock-swap").addEventListener("click", swapDockPair);
+document.getElementById("dock-start").addEventListener("click", resetDockPoses);
+dockCrystalButton.addEventListener("click", crystalPose);
+
+// Desktop: Shift+drag on a molecule moves it in the plane of the screen,
+// Shift+Alt+drag turns it about its centre. Registered for the capture
+// phase so that orbiting is switched off before OrbitControls sees the press.
+let desktopDrag = null; // {name, x, y, startPosition, startQuaternion, turn, pixel}
+
+function objectUnderPointer(event) {
+  if (!currentModel) return null;
+  const rect = renderer.domElement.getBoundingClientRect();
+  const ndc = new THREE.Vector2(
+    ((event.clientX - rect.left) / rect.width) * 2 - 1,
+    -((event.clientY - rect.top) / rect.height) * 2 + 1,
+  );
+  raycaster.setFromCamera(ndc, camera);
+  for (const hit of raycaster.intersectObject(currentModel, true)) {
+    for (let object = hit.object; object; object = object.parent) {
+      if (object.userData.objectName) return object.userData.objectName;
+    }
+  }
+  return null;
+}
+
+renderer.domElement.addEventListener(
+  "pointerdown",
+  (event) => {
+    if (!event.shiftKey || Object.keys(sceneObjects).length < 2) return;
+    const name = objectUnderPointer(event);
+    if (!name) return;
+    const root = objectRoots.get(name);
+    // how far one pixel is, in metres, at the molecule's distance from the camera
+    const center = currentModel.localToWorld(root.userData.center.clone().applyMatrix4(root.matrix));
+    const distance = camera.position.distanceTo(center);
+    const height = renderer.domElement.getBoundingClientRect().height;
+    desktopDrag = {
+      name,
+      x: event.clientX,
+      y: event.clientY,
+      startPosition: root.position.clone(),
+      startQuaternion: root.quaternion.clone(),
+      turn: event.altKey,
+      pixel: (2 * distance * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))) / height,
+    };
+    controls.enabled = false;
+    renderer.domElement.setPointerCapture(event.pointerId);
+  },
+  { capture: true },
+);
+
+renderer.domElement.addEventListener("pointermove", (event) => {
+  if (!desktopDrag) return;
+  const root = objectRoots.get(desktopDrag.name);
+  if (!root) return;
+  const dx = event.clientX - desktopDrag.x;
+  const dy = event.clientY - desktopDrag.y;
+  const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
+  const up = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+  let worldShift = new THREE.Vector3();
+  let worldTurn = new THREE.Quaternion();
+  if (desktopDrag.turn) {
+    worldTurn = new THREE.Quaternion()
+      .setFromAxisAngle(up, dx * 0.01)
+      .multiply(new THREE.Quaternion().setFromAxisAngle(right, dy * 0.01));
+  } else {
+    worldShift = right.multiplyScalar(dx * desktopDrag.pixel).addScaledVector(up, -dy * desktopDrag.pixel);
+  }
+  const { shift, turn } = worldToModelMotion(worldShift, worldTurn);
+  moveObject(root, desktopDrag.startPosition, desktopDrag.startQuaternion, shift, turn);
+  posesChanged();
+});
+
+function endDesktopDrag() {
+  if (!desktopDrag) return;
+  desktopDrag = null;
+  controls.enabled = true;
+  scheduleHistoryCommit();
+}
+renderer.domElement.addEventListener("pointerup", endDesktopDrag);
+renderer.domElement.addEventListener("pointercancel", endDesktopDrag);
 frameSlider.addEventListener("input", () => {
   frameValue.textContent = `${frameSlider.value} / ${frameSlider.max}`;
 });
@@ -3122,9 +4107,8 @@ function scheduleApplySelection() {
 // PyMOL pipeline and writes baked/manifest.json, pointed to by a meta tag
 // in its copy of index.html; that switches the page to loading those files. Only controls with a baked equivalent
 // stay visible: the baked representations, color scheme, background,
-// selection, measure, reset view.
+// selection, measure, reset view, and adding further baked molecules.
 let staticManifest = null;
-const staticAtomCache = new Map();
 
 // bake_static.py marks its copy of index.html with this meta tag, so the
 // live-server page never makes a probing request that would 404.
@@ -3139,24 +4123,22 @@ function setUpStaticControls(manifest) {
   document.querySelectorAll("[data-server-only]").forEach((el) => {
     el.hidden = true;
   });
-  for (const option of Array.from(moleculeSelect.options)) {
-    if (!manifest.molecules.includes(option.value)) option.remove();
+  for (const select of [moleculeSelect, addObjectSelect]) {
+    for (const option of Array.from(select.options)) {
+      if (!manifest.molecules.includes(option.value)) option.remove();
+    }
   }
+  staticObjects = { mol: moleculeSelect.value };
   for (const checkbox of repCheckboxes) {
     if (!manifest.reps.includes(checkbox.value)) checkbox.closest("label").remove();
   }
 }
 
-async function loadStaticAtoms(molecule) {
-  if (!staticAtomCache.has(molecule)) {
-    const response = await fetch(staticManifest.atoms[molecule]);
-    staticAtomCache.set(molecule, await response.json());
-  }
-  return staticAtomCache.get(molecule);
-}
-
 async function applySelection() {
   if (staticManifest) {
+    // a new first molecule starts a new scene, as on the server
+    if (moleculeSelect.value !== staticObjects.mol) staticObjects = { mol: moleculeSelect.value };
+    renderObjectList(staticObjectList());
     await syncScene();
     return;
   }
