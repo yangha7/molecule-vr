@@ -465,3 +465,34 @@ def test_clashing_atoms_turn_red_and_recover(live_server):
         assert red not in colors(ben)
         assert errors == []
         browser.close()
+
+
+# --- a link that opens a docking example ---
+
+
+def test_a_link_opens_a_docking_example_in_the_static_build(docking_site):
+    with sync_playwright() as p:
+        browser, page, errors = _open(p, docking_site)
+        page.goto(f"{docking_site}/?molecule=3ptb_trypsin&add=3ptb_benzamidine,not_a_molecule", wait_until="networkidle")
+        _wait_idle(page, f"Object.keys({D}.objects).length === 2")
+        assert page.evaluate(f"() => {D}.objects") == {"mol": "3ptb_trypsin", "3ptb_benzamidine": "3ptb_benzamidine"}
+        assert page.evaluate(f"() => {D}.handMode") == "each"
+        assert page.evaluate(f"() => {D}.dockPair") == ["mol", "3ptb_benzamidine"]
+        assert page.evaluate(f"() => {D}.dock")["rmsd"] > 10  # beside trypsin, to be docked
+        assert errors == []
+        browser.close()
+
+
+def test_a_link_opens_a_docking_example_on_the_live_server(live_server):
+    with sync_playwright() as p:
+        browser, page, errors = _open(p, live_server)
+        page.goto(live_server, wait_until="networkidle")
+        page.evaluate("async () => { await fetch('/api/scene?molecule=1crn&export=0'); }")
+        page.goto(f"{live_server}/?molecule=101d_dna&add=101d_netropsin", wait_until="networkidle")
+        _wait_idle(page, f"Object.keys({D}.objects).length === 2")
+        assert page.evaluate(f"() => {D}.objects") == {"mol": "101d_dna", "101d_netropsin": "101d_netropsin"}
+        assert page.evaluate(f"() => {D}.dockPair") == ["mol", "101d_netropsin"]
+        page.evaluate(f"() => {D}.crystalPose()")
+        assert len(page.evaluate(f"() => {D}.dock")["polar"]) == 12
+        assert errors == []
+        browser.close()

@@ -4322,5 +4322,34 @@ availableReps = repCheckboxes
   .map((checkbox) => checkbox.value)
   .filter((rep) => !staticManifest || staticManifest.reps.includes(rep));
 availableReps.forEach((rep) => shownByRep.set(rep, new Set()));
-await syncScene();
-if (!staticManifest) refreshObjects();
+
+// A link can open a scene: ?molecule=3ptb_trypsin&add=3ptb_benzamidine loads
+// trypsin and adds benzamidine beside it, ready to dock. Unknown names are
+// ignored. `add` takes several molecules, separated by commas.
+const linkParams = new URLSearchParams(window.location.search);
+const linkMolecule = linkParams.get("molecule");
+const offered = (select, molecule) => Array.from(select.options).some((o) => o.value === molecule);
+if (linkMolecule && offered(moleculeSelect, linkMolecule)) moleculeSelect.value = linkMolecule;
+const linkAdds = (linkParams.get("add") || "")
+  .split(",")
+  .map((molecule) => molecule.trim())
+  .filter((molecule) => offered(addObjectSelect, molecule));
+
+if (staticManifest) {
+  staticObjects = { mol: moleculeSelect.value };
+  for (const molecule of linkAdds) {
+    let name = molecule;
+    for (let n = 2; name in staticObjects; n++) name = `${molecule}_${n}`;
+    staticObjects[name] = molecule;
+  }
+  renderObjectList(staticObjectList());
+  await syncScene();
+} else {
+  await syncScene();
+  refreshObjects();
+  if (linkMolecule && linkMolecule !== sceneObjects.mol) await applySelection();
+  for (const molecule of linkAdds) {
+    addObjectSelect.value = molecule;
+    await addObject();
+  }
+}

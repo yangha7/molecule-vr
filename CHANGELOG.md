@@ -11,6 +11,7 @@ Version numbers follow [Semantic Versioning](https://semver.org). While the majo
 - Fixtures `3ptb_trypsin`, `3ptb_benzamidine`, `101d_dna` and `101d_netropsin`, made by `tools/split_complex.py`.
 - The hosted build can load additional molecules.
 - `/api/layer` takes `object=` to export one object.
+- A link can open a scene: `?molecule=3ptb_trypsin&add=3ptb_benzamidine`.
 
 ### Changed
 - Each object is drawn from its own layers, so selection markers and hydrogen bonds ride with their molecule, and distances, angles and dihedrals between two molecules follow both and update their labels while a molecule is moved.

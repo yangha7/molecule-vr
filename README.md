@@ -101,6 +101,8 @@ A second molecule can be loaded and moved against the first, one molecule in eac
 
 Where both molecules are halves of one PDB entry (the fixtures named `<entry>_<part>`), the readout adds the root-mean-square deviation (RMSD) of the smaller one from its crystal position relative to the other, and "crystal pose" shows that position. For benzamidine in trypsin (`3ptb_trypsin`, `3ptb_benzamidine`), the crystal pose gives six polar contacts, among them the salt bridge from the amidine N1 and N2 to Asp189 OD1 (2.92 Å) and OD2 (2.87 Å).
 
+A link can open a docking example ready to go: add `?molecule=<first>&add=<second>` to the address, for example `https://yangha7.github.io/vrpymol-python/?molecule=3ptb_trypsin&add=3ptb_benzamidine` or `?molecule=101d_dna&add=101d_netropsin`. `add` takes several molecules, separated by commas.
+
 On desktop, Shift+drag on a molecule moves it in the plane of the screen and Shift+Alt+drag turns it; the side panel's "docking" section offers the same choices as the menu.
 
 ### Example: the hydrogen bonds of a base pair
@@ -222,7 +224,7 @@ python -m pytest -q
 Expected output, with a run time of about 2.5 min on the development machine:
 
 ```
-103 passed in 149.33s (0:02:29)
+105 passed in 151.53s (0:02:31)
 ```
 
 The tests use pymol-open-source itself, without mocks, and drive the page in headless Chromium through Playwright. VR input is exercised in two ways: by calling the page's controller handlers directly, and, in `tests/test_static_site.py`, through Meta's Immersive Web Emulation Runtime, which presents an emulated Quest 3 to the page. That test downloads the emulator from esm.sh and therefore needs network access.
