@@ -957,12 +957,20 @@ async function syncScene() {
   if (newMolecule) resetHistory(); // undo never reaches back into another molecule
 }
 
+// Back to the starting view: the one a shared link set up (see "saving"),
+// or else the molecule fitted in front of the viewer.
 function resetView() {
   if (currentModel && currentFit) {
     // model may currently be parented to a controller (mid-grab) -- always
     // reattach to the scene first so the fit position below is world-space.
     scene.attach(currentModel);
-    applyFit(currentModel, currentFit);
+    if (homeView) {
+      currentModel.position.fromArray(homeView.model.position);
+      currentModel.quaternion.fromArray(homeView.model.quaternion);
+      currentModel.scale.setScalar(homeView.model.scale);
+    } else {
+      applyFit(currentModel, currentFit);
+    }
     // so a ray cast before the next rendered frame sees the model where
     // it now is, not where it was
     currentModel.updateMatrixWorld(true);
@@ -970,9 +978,10 @@ function resetView() {
   grabbers.length = 0;
   twoHand = null;
   objectGrabs.clear(); // a held molecule's motion is measured against the old view
-  camera.position.copy(DEFAULT_CAMERA_POSITION);
-  controls.target.copy(DEFAULT_CONTROLS_TARGET);
+  camera.position.copy(homeView ? new THREE.Vector3(...homeView.camera.position) : DEFAULT_CAMERA_POSITION);
+  controls.target.copy(homeView ? new THREE.Vector3(...homeView.camera.target) : DEFAULT_CONTROLS_TARGET);
   controls.update();
+  if (phoneView) phoneView.recenter = true;
 }
 
 // --- M7: controller grab / rotate / two-handed scale ---
@@ -1078,7 +1087,8 @@ function onGrabStart(event) {
   if (controller.userData.isHand || grabbers.includes(controller) || objectGrabs.has(controller)) return;
   // One molecule per hand: the grip moves this hand's molecule, wherever
   // the ray points.
-  const own = handMode === "each" ? moleculeOfController(controller) : null;
+  // (a view-only link can turn the whole scene but not take it apart)
+  const own = handMode === "each" && !viewOnly ? moleculeOfController(controller) : null;
   if (own) {
     startObjectGrab(controller, own);
     return;
@@ -2379,7 +2389,7 @@ renderer.domElement.addEventListener("pointerdown", (event) => {
   pointerDownAt = [event.clientX, event.clientY];
 });
 renderer.domElement.addEventListener("click", (event) => {
-  if (!currentModel || !pointerDownAt) return;
+  if (!currentModel || !pointerDownAt || viewOnly) return;
   if (Math.hypot(event.clientX - pointerDownAt[0], event.clientY - pointerDownAt[1]) > 5) return;
   const rect = renderer.domElement.getBoundingClientRect();
   const ndc = new THREE.Vector2(
@@ -2750,7 +2760,7 @@ function syncHistoryControls() {
 undoButton.addEventListener("click", undo);
 redoButton.addEventListener("click", redo);
 window.addEventListener("keydown", (event) => {
-  if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "z") return;
+  if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "z" || viewOnly) return;
   if (["INPUT", "SELECT", "TEXTAREA"].includes(event.target.tagName)) return; // let text fields undo typing
   event.preventDefault();
   if (event.shiftKey) redo();
@@ -2972,8 +2982,9 @@ function menuButtons() {
   const names = Object.keys(sceneObjects);
   const docking = names.length >= 2;
   const removable = names.filter((name) => name !== "mol");
+  place(right - 120, SEQ_ROW_OBJECTS, 120, [{ kind: "saveView", label: "save view" }]);
   if (removable.length > 0) {
-    const width = Math.min(200, (right - x - 14 + SEQ_BUTTON_GAP) / removable.length - SEQ_BUTTON_GAP);
+    const width = Math.min(200, (right - 120 - 14 - x - 14) / removable.length - SEQ_BUTTON_GAP);
     place(x + 14, SEQ_ROW_OBJECTS, width, removable.map(
       (name) => ({ kind: "removeObject", name, label: `remove ${objectLabel(name)}` }),
     ));
@@ -3072,6 +3083,8 @@ function describeAction(action) {
       return "select every residue";
     case "invert":
       return "swap selected and unselected";
+    case "saveView":
+      return "put a link to this view in the address bar, to copy or share after leaving VR";
     case "candidate":
       return "choose the molecule to add";
     case "addObject":
@@ -3170,6 +3183,11 @@ function runMenuAction(action) {
       break;
     case "invert":
       invertSelection();
+      break;
+    case "saveView":
+      shareView(false).then((link) => {
+        hud.textContent = `view saved in the address bar (${link.length} characters)`;
+      });
       break;
     case "candidate":
       stepCandidate(action.step);
@@ -3456,6 +3474,7 @@ function updatePanelPointers() {
 // Put the board below the viewer's line of sight, leaned back to face them,
 // squared up to whichever way they are currently looking.
 function showSequencePanel() {
+  if (viewOnly) return; // students get no menu
   const viewer = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
   const head = viewer.getWorldPosition(new THREE.Vector3());
   const forward = viewer.getWorldDirection(new THREE.Vector3());
@@ -3488,7 +3507,7 @@ function pollMenuButtons(session) {
     const down = { menu: Boolean(buttons[4]?.pressed), undo: Boolean(buttons[5]?.pressed) };
     const before = menuButtonWasDown.get(source) || {};
     if (down.menu && !before.menu) toggleSequencePanel();
-    if (down.undo && !before.undo) undo();
+    if (down.undo && !before.undo && !viewOnly) undo();
     menuButtonWasDown.set(source, down);
   }
 }
@@ -3520,6 +3539,7 @@ function placePanelOnEnteringVr() {
 // molecule it uses the active tool: select the residue the ray hits, or
 // pick the atom under the ray for a measurement.
 function onTriggerStart(event) {
+  if (viewOnly) return;
   const controller = event.target;
   const item = panelItemAt(controller);
   if (item !== undefined) {
@@ -3556,7 +3576,7 @@ renderer.setAnimationLoop((time) => {
   // capped so a stalled frame (scene reload, tab switch) can't cause a jump
   const dt = lastFrameTime === null ? 0 : Math.min((time - lastFrameTime) / 1000, 0.1);
   lastFrameTime = time;
-  controls.update();
+  if (!phoneView) controls.update(); // in the phone view the motion sensors turn the camera
   updateTwoHandGrab();
   updateObjectGrabs();
   const session = renderer.xr.getSession();
@@ -3570,7 +3590,12 @@ renderer.setAnimationLoop((time) => {
   updateToolHover();
   updateLabelScales();
   if (seqDirty) drawSequence();
-  renderer.render(scene, camera);
+  if (phoneView && !renderer.xr.isPresenting) {
+    updatePhoneView(time);
+    renderStereo();
+  } else {
+    renderer.render(scene, camera);
+  }
 });
 
 window.vrPymolResetView = resetView;
@@ -4136,7 +4161,7 @@ function objectUnderPointer(event) {
 renderer.domElement.addEventListener(
   "pointerdown",
   (event) => {
-    if (!event.shiftKey || Object.keys(sceneObjects).length < 2) return;
+    if (!event.shiftKey || viewOnly || Object.keys(sceneObjects).length < 2) return;
     const name = objectUnderPointer(event);
     if (!name) return;
     const root = objectRoots.get(name);
@@ -4334,6 +4359,575 @@ cartoonSmoothLoops.addEventListener("change", scheduleApplySelection);
 resetViewButton.addEventListener("click", resetView);
 window.vrPymolApplySelection = applySelection;
 
+// --- saving: coordinates as a PDB file, and views as links ---
+//
+// "save PDB" writes every loaded molecule where it now is, in the frame of
+// molecule 1 (or of the first molecule) as its own file has it: after a
+// docking, the receptor keeps its coordinates and the ligand is where it
+// was put. Written in the browser, from the atom table, so the hosted build
+// can do it too; the hydrogens PyMOL added are not written.
+//
+// A view -- molecules and their poses, what is shown how, colours,
+// opacity, H-bonds, measurements, zoom and orientation, background -- is
+// carried in the link itself, compressed, after "#view=". Nothing is
+// stored anywhere, so a link works on the hosted build and keeps working.
+// A link with "#lock&view=" is view only: students can walk around, turn
+// and zoom the whole scene, and go back to the saved view, but change
+// nothing.
+
+let viewOnly = false;
+let homeView = null; // {model, camera} the opening view of a link; "reset view" returns to it
+const VIEW_VERSION = 1;
+
+const shareSection = document.getElementById("share-section");
+const shareLinkField = document.getElementById("share-link");
+const shareQr = document.getElementById("share-qr");
+const viewerSection = document.getElementById("viewer-section");
+
+function pdbAtomName(atom) {
+  const element = String(atom.element || "").trim();
+  // a one-letter element's atom name starts in column 14 (" CA "), others in 13
+  return atom.name.length < 4 && element.length === 1 ? ` ${atom.name}`.padEnd(4) : atom.name.padEnd(4).slice(0, 4);
+}
+
+function pdbNumber(value, width, digits) {
+  return value.toFixed(digits).padStart(width).slice(-width);
+}
+
+function pdbText() {
+  const names = Object.keys(sceneObjects);
+  const reference = validPair() ? dockPair[0] : names[0];
+  const toReference = objectRoots.get(reference).matrix.clone().invert();
+  const segment = (i) => `M${i + 1}`;
+  const lines = [
+    `REMARK   1 WRITTEN BY VR PYMOL ON ${new Date().toISOString().slice(0, 10)}`,
+    `REMARK   1 COORDINATES IN THE FRAME OF ${sceneObjects[reference].toUpperCase()}, AS IN ITS OWN FILE`,
+  ];
+  names.forEach((name, i) => {
+    const role = name === reference ? "REFERENCE, NOT MOVED" : "AS PLACED IN THE VIEWER";
+    lines.push(`REMARK   1 SEGMENT ${segment(i)}: ${sceneObjects[name].toUpperCase()} (${role})`);
+  });
+  let serial = 1;
+  const p = new THREE.Vector3();
+  names.forEach((name, i) => {
+    const matrix = toReference.clone().multiply(objectRoots.get(name).matrix);
+    let last = null;
+    for (const atom of sceneAtoms) {
+      if (atom.object !== name) continue;
+      p.fromArray(atom.coord).applyMatrix4(matrix);
+      const het = atom.het ?? (ONE_LETTER[atom.resn] ? 0 : 1);
+      const [, resi = String(atom.resi), icode = " "] = /^(-?\d+)([A-Za-z]?)$/.exec(atom.resi) || [];
+      lines.push(
+        (het ? "HETATM" : "ATOM  ") +
+          String(serial++ % 100000).padStart(5) +
+          " " +
+          pdbAtomName(atom) +
+          (atom.alt || " ").slice(0, 1) +
+          atom.resn.padStart(3).slice(-3) +
+          " " +
+          (atom.chain || " ").slice(0, 1) +
+          resi.padStart(4).slice(-4) +
+          (icode || " ") +
+          "   " +
+          pdbNumber(p.x, 8, 3) +
+          pdbNumber(p.y, 8, 3) +
+          pdbNumber(p.z, 8, 3) +
+          pdbNumber(atom.q ?? 1, 6, 2) +
+          pdbNumber(atom.b ?? 0, 6, 2) +
+          "      " +
+          segment(i).padEnd(4) +
+          String(atom.element || "").toUpperCase().padStart(2),
+      );
+      last = atom;
+    }
+    if (last) {
+      lines.push(`TER   ${String(serial++ % 100000).padStart(5)}      ${last.resn.padStart(3)} ${(last.chain || " ").slice(0, 1)}`);
+    }
+  });
+  lines.push("END");
+  return `${lines.join("\n")}\n`;
+}
+
+function savePdb() {
+  const name = Object.values(sceneObjects).join("+");
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([pdbText()], { type: "chemical/x-pdb" }));
+  link.download = `${name}.pdb`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  hud.textContent = `saved ${name}.pdb`;
+}
+
+// Residue keys as ranges of residue ordinals ("0-45,50"): a view of a whole
+// protein then takes a few characters instead of one key per residue.
+function rangesOf(keys) {
+  const ordinals = keys
+    .map((key) => residueByKey.get(key)?.ordinal)
+    .filter((ordinal) => ordinal !== undefined)
+    .sort((a, b) => a - b);
+  const runs = [];
+  for (const ordinal of ordinals) {
+    const last = runs[runs.length - 1];
+    if (last && ordinal === last[1] + 1) last[1] = ordinal;
+    else if (!last || ordinal !== last[1]) runs.push([ordinal, ordinal]);
+  }
+  return runs.map(([a, b]) => (a === b ? `${a}` : `${a}-${b}`)).join(",");
+}
+
+function keysOf(ranges) {
+  const keys = [];
+  for (const run of String(ranges || "").split(",").filter(Boolean)) {
+    const [a, b = a] = run.split("-").map(Number);
+    for (let ordinal = a; ordinal <= b; ordinal++) {
+      if (allResidues[ordinal]) keys.push(allResidues[ordinal].key);
+    }
+  }
+  return keys;
+}
+
+// [[key, value], ...] -> [[value, ranges], ...] and back
+function groupByValue(pairs) {
+  const byValue = new Map();
+  for (const [key, value] of pairs) {
+    if (!byValue.has(value)) byValue.set(value, []);
+    byValue.get(value).push(key);
+  }
+  return Array.from(byValue, ([value, keys]) => [value, rangesOf(keys)]);
+}
+
+function ungroup(groups) {
+  return groups.flatMap(([value, ranges]) => keysOf(ranges).map((key) => [key, value]));
+}
+
+const round4 = (values) => values.map((v) => Number(v.toFixed(4)));
+
+function captureView() {
+  const state = captureState();
+  const position = new THREE.Vector3();
+  const quaternion = new THREE.Quaternion();
+  const scale = new THREE.Vector3();
+  currentModel.updateMatrixWorld(true);
+  currentModel.matrixWorld.decompose(position, quaternion, scale);
+  return {
+    v: VIEW_VERSION,
+    objects: Object.entries(sceneObjects),
+    frame: Number(frameSlider.value) || 1,
+    state: {
+      ...state,
+      selected: rangesOf(state.selected),
+      shown: Object.fromEntries(Object.entries(state.shown).map(([rep, keys]) => [rep, rangesOf(keys)])),
+      schemes: groupByValue(state.schemes),
+      colors: groupByValue(state.colors),
+      opacity: groupByValue(state.opacity),
+      hydrogens: rangesOf(state.hydrogens),
+      groups: state.groups.map((group) => ({ name: group.name, keys: rangesOf(group.keys) })),
+    },
+    model: { position: round4(position.toArray()), quaternion: round4(quaternion.toArray()), scale: Number(scale.x.toPrecision(5)) },
+    camera: { position: round4(camera.position.toArray()), target: round4(controls.target.toArray()) },
+    background: `#${scene.background.getHexString()}`,
+    dock: { pair: dockPair, hands: handMode, contacts: dockContacts },
+  };
+}
+
+function expandState(compact) {
+  return {
+    ...compact,
+    selected: keysOf(compact.selected),
+    shown: Object.fromEntries(Object.entries(compact.shown).map(([rep, ranges]) => [rep, keysOf(ranges)])),
+    schemes: ungroup(compact.schemes),
+    colors: ungroup(compact.colors),
+    opacity: ungroup(compact.opacity),
+    hydrogens: keysOf(compact.hydrogens),
+    groups: compact.groups.map((group) => ({ name: group.name, keys: keysOf(group.keys) })),
+  };
+}
+
+function toBase64Url(bytes) {
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function fromBase64Url(text) {
+  const binary = atob(text.replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(binary, (c) => c.charCodeAt(0));
+}
+
+async function encodeView(view) {
+  const stream = new Blob([JSON.stringify(view)]).stream().pipeThrough(new CompressionStream("deflate-raw"));
+  return toBase64Url(new Uint8Array(await new Response(stream).arrayBuffer()));
+}
+
+async function decodeView(text) {
+  const stream = new Blob([fromBase64Url(text)]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  return JSON.parse(await new Response(stream).text());
+}
+
+async function viewLink(locked) {
+  const base = `${window.location.origin}${window.location.pathname}`;
+  return `${base}#${locked ? "lock&" : ""}view=${await encodeView(captureView())}`;
+}
+
+// The teacher's buttons: a link for students (view only, with a QR code
+// for phones) or one to keep working from. Either is also put in the
+// address bar, so it can be bookmarked or copied from there.
+async function shareView(locked) {
+  const link = await viewLink(locked);
+  window.history.replaceState(null, "", link); // (`history` here is the undo list)
+  shareLinkField.value = link;
+  shareLinkField.hidden = false;
+  try {
+    await navigator.clipboard.writeText(link);
+    hud.textContent = `${locked ? "student" : "editable"} link copied (${link.length} characters)`;
+  } catch {
+    hud.textContent = `${locked ? "student" : "editable"} link ready below (${link.length} characters)`;
+  }
+  drawQr(locked ? link : null);
+  return link;
+}
+
+function drawQr(link) {
+  shareQr.innerHTML = "";
+  if (!link || typeof window.qrcode !== "function") return;
+  // type 0: the smallest QR version that holds the link; "L": most room for data
+  const qr = window.qrcode(0, "L");
+  qr.addData(link, "Byte");
+  try {
+    qr.make();
+  } catch {
+    shareQr.textContent = "too long for a QR code -- share the link instead";
+    return;
+  }
+  shareQr.innerHTML = qr.createSvgTag({ cellSize: 3, margin: 2, scalable: true });
+}
+
+// Switch the page to what a view-only link allows.
+function enterViewOnly() {
+  viewOnly = true;
+  document.body.classList.add("view-only");
+  viewerSection.hidden = false;
+  seqPanel.visible = false;
+  setTool("select");
+  setHandMode("together");
+}
+
+// Install a view on the scene, once its molecules are loaded.
+async function applyView(view) {
+  const state = expandState(view.state);
+  if (state.hydrogens.length > 0) await loadHydrogens();
+  restoreState(state);
+  const names = Object.keys(sceneObjects);
+  if (view.dock?.pair?.every((name) => !name || names.includes(name))) dockPair = [...view.dock.pair];
+  handMode = view.dock?.hands === "each" && !viewOnly ? "each" : "together";
+  dockContacts = view.dock?.contacts ?? true;
+  posesChanged();
+  syncDockControls();
+  if (view.background) {
+    scene.background = new THREE.Color(view.background);
+    bgColor.value = view.background;
+  }
+  homeView = { model: view.model, camera: view.camera };
+  resetView();
+  resetHistory(); // undo starts from the view as shared
+}
+
+// "#view=..." (and "#lock") from the address, or null.
+async function viewFromAddress() {
+  const params = new URLSearchParams(window.location.hash.slice(1));
+  const text = params.get("view");
+  if (!text) return null;
+  try {
+    const view = await decodeView(text);
+    if (view.v !== VIEW_VERSION) throw new Error(`view version ${view.v}`);
+    return { view, locked: params.has("lock") };
+  } catch (error) {
+    hud.textContent = `this link's view could not be read (${error.message})`;
+    return null;
+  }
+}
+
+document.getElementById("share-student").addEventListener("click", () => shareView(true));
+document.getElementById("share-edit").addEventListener("click", () => shareView(false));
+document.getElementById("save-pdb").addEventListener("click", savePdb);
+document.getElementById("viewer-home").addEventListener("click", resetView);
+for (const id of ["phone-view", "viewer-phone"]) {
+  document.getElementById(id).addEventListener("click", () => enterPhoneView());
+}
+
+// --- phone viewer: side-by-side stereo for a cardboard box ---
+//
+// Phones are not WebXR headsets: iOS Safari has no WebXR, and Chrome on
+// Android no longer reliably offers a VR session without a headset. So
+// phones get a mode of their own: the scene drawn twice, side by side, one
+// image per eye, turned by the phone's motion sensors. A phone tracks
+// rotation only, not position, so the viewer looks around but does not
+// walk around; a ring of large buttons under the molecule turns it and
+// brings it closer. A button is pressed by looking at it (the dot in the
+// middle of the view) and either tapping the screen -- the lever of most
+// cardboard boxes does that -- or keeping the dot on it for 1.5 s.
+
+const PHONE_HEAD = new THREE.Vector3(0, 1.2, 0.05); // where the viewer's eyes are: half a metre from the molecule
+const PHONE_FOV = 80; // degrees, vertical, per eye
+const DWELL_MS = 1500;
+const PHONE_TURN = 15; // degrees per press
+const PHONE_ZOOM = 1.25; // per press
+const PHONE_BUTTONS = [
+  ["left", "⟲ turn"],
+  ["closer", "+ closer"],
+  ["home", "⌂ teacher's view"],
+  ["further", "− further"],
+  ["right", "turn ⟳"],
+  ["exit", "✕ exit"],
+];
+
+let phoneView = null; // {sensor, recenter, yaw, hover, hoverSince, group, cursor, fill, saved}
+const stereoCamera = new THREE.StereoCamera();
+stereoCamera.aspect = 0.5;
+
+function phoneButtonMesh(label) {
+  const canvas = document.createElement("canvas");
+  canvas.width = 256;
+  canvas.height = 96;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "rgba(20, 30, 60, 0.9)";
+  ctx.fillRect(0, 0, 256, 96);
+  ctx.strokeStyle = "#9db4ff";
+  ctx.lineWidth = 6;
+  ctx.strokeRect(3, 3, 250, 90);
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 34px sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label, 128, 50, 236);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return new THREE.Mesh(
+    new THREE.PlaneGeometry(0.12, 0.045),
+    new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthTest: false }),
+  );
+}
+
+// The buttons, on an arc a little below eye level, facing the viewer.
+function buildPhoneControls() {
+  const group = new THREE.Group();
+  group.name = "phone-controls";
+  PHONE_BUTTONS.forEach(([action, label], i) => {
+    const mesh = phoneButtonMesh(label);
+    const angle = THREE.MathUtils.degToRad((i - (PHONE_BUTTONS.length - 1) / 2) * 14);
+    mesh.position.set(Math.sin(angle) * 0.5, PHONE_HEAD.y - 0.22, PHONE_HEAD.z - Math.cos(angle) * 0.5);
+    mesh.lookAt(PHONE_HEAD);
+    mesh.renderOrder = 1001;
+    mesh.userData.action = action;
+    group.add(mesh);
+  });
+  scene.add(group);
+  // the gaze dot, and a disc that fills while it rests on a button
+  const cursor = new THREE.Mesh(
+    new THREE.RingGeometry(0.004, 0.007, 24),
+    new THREE.MeshBasicMaterial({ color: 0xffffff, depthTest: false, transparent: true }),
+  );
+  const fill = new THREE.Mesh(
+    new THREE.CircleGeometry(0.004, 24),
+    new THREE.MeshBasicMaterial({ color: 0x66ccff, depthTest: false, transparent: true }),
+  );
+  for (const mesh of [cursor, fill]) {
+    mesh.position.set(0, 0, -0.4);
+    mesh.renderOrder = 1002;
+    camera.add(mesh);
+  }
+  fill.scale.setScalar(0);
+  if (!camera.parent) scene.add(camera); // so its children are drawn
+  return { group, cursor, fill };
+}
+
+// The phone's orientation, as a camera quaternion (the W3C device
+// orientation angles, for a screen turned by `screenAngle`).
+function sensorQuaternion({ alpha, beta, gamma }, screenAngle, target) {
+  const euler = new THREE.Euler(
+    THREE.MathUtils.degToRad(beta),
+    THREE.MathUtils.degToRad(alpha),
+    -THREE.MathUtils.degToRad(gamma),
+    "YXZ",
+  );
+  target.setFromEuler(euler);
+  target.multiply(new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5))); // camera looks out of the back
+  target.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -THREE.MathUtils.degToRad(screenAngle)));
+  return target;
+}
+
+function onDeviceOrientation(event) {
+  if (!phoneView || event.alpha === null) return;
+  phoneView.sensor = { alpha: event.alpha, beta: event.beta, gamma: event.gamma };
+}
+
+async function enterPhoneView() {
+  if (phoneView) return;
+  // iOS asks the user first; the request must come straight from the tap
+  const ask = window.DeviceOrientationEvent?.requestPermission;
+  if (typeof ask === "function") {
+    try {
+      if ((await ask.call(window.DeviceOrientationEvent)) !== "granted") {
+        hud.textContent = "the motion sensors are needed to look around -- allow them and try again";
+        return;
+      }
+    } catch {
+      // not from a tap (tests), or refused
+    }
+  }
+  // Fullscreen and a landscape lock help but are not needed, and not
+  // waited for: iPhones have no fullscreen for pages, and on a desktop the
+  // lock can stay pending for ever.
+  Promise.resolve(document.documentElement.requestFullscreen?.())
+    .then(() => screen.orientation?.lock?.("landscape"))
+    .catch(() => {});
+  phoneView = {
+    sensor: null,
+    recenter: true,
+    yaw: new THREE.Quaternion(),
+    hover: null,
+    hoverSince: 0,
+    saved: { position: camera.position.clone(), quaternion: camera.quaternion.clone(), fov: camera.fov },
+    ...buildPhoneControls(),
+  };
+  controls.enabled = false;
+  seqPanel.visible = false;
+  document.body.classList.add("phone-view");
+  camera.position.copy(PHONE_HEAD);
+  camera.fov = PHONE_FOV;
+  camera.updateProjectionMatrix();
+  window.addEventListener("deviceorientation", onDeviceOrientation);
+  hud.textContent = "phone view: look at a button and tap the screen, or keep looking at it";
+}
+
+function exitPhoneView() {
+  if (!phoneView) return;
+  window.removeEventListener("deviceorientation", onDeviceOrientation);
+  scene.remove(phoneView.group);
+  camera.remove(phoneView.cursor, phoneView.fill);
+  camera.position.copy(phoneView.saved.position);
+  camera.quaternion.copy(phoneView.saved.quaternion);
+  camera.fov = phoneView.saved.fov;
+  camera.updateProjectionMatrix();
+  phoneView = null;
+  controls.enabled = true;
+  controls.update();
+  document.body.classList.remove("phone-view");
+  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+}
+
+// Turn the whole scene about the vertical through the molecule's centre.
+function turnModel(degrees) {
+  if (!currentModel || !currentFit) return;
+  currentModel.updateMatrix();
+  const pivot = currentFit.center.clone().applyMatrix4(currentModel.matrix);
+  const turn = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), THREE.MathUtils.degToRad(degrees));
+  currentModel.position.sub(pivot).applyQuaternion(turn).add(pivot);
+  currentModel.quaternion.premultiply(turn);
+}
+
+function pressPhoneButton(action) {
+  if (action === "left") turnModel(-PHONE_TURN);
+  else if (action === "right") turnModel(PHONE_TURN);
+  else if (action === "closer") zoomModel(PHONE_ZOOM);
+  else if (action === "further") zoomModel(1 / PHONE_ZOOM);
+  else if (action === "home") resetView();
+  else if (action === "exit") exitPhoneView();
+}
+
+function updatePhoneView(time) {
+  if (phoneView.sensor) {
+    const sensor = sensorQuaternion(phoneView.sensor, screen.orientation?.angle ?? window.orientation ?? 0, new THREE.Quaternion());
+    if (phoneView.recenter) {
+      // turn the world so that where the phone points now is straight at the molecule
+      const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(sensor);
+      phoneView.yaw.setFromAxisAngle(new THREE.Vector3(0, 1, 0), -Math.atan2(-forward.x, -forward.z));
+      phoneView.recenter = false;
+    }
+    camera.quaternion.multiplyQuaternions(phoneView.yaw, sensor);
+  }
+  camera.updateMatrixWorld(true);
+  raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+  const hit = raycaster.intersectObjects(phoneView.group.children, false)[0];
+  const hover = hit ? hit.object : null;
+  if (hover !== phoneView.hover) {
+    phoneView.hover?.material.color.set(0xffffff);
+    hover?.material.color.set(0x99ccff);
+    phoneView.hover = hover;
+    phoneView.hoverSince = time;
+  }
+  // resting on a button presses it, and keeps pressing it while it rests there
+  const progress = hover ? Math.min((time - phoneView.hoverSince) / DWELL_MS, 1) : 0;
+  phoneView.fill.scale.setScalar(progress * 1.75);
+  if (hover && progress >= 1) {
+    phoneView.hoverSince = time;
+    pressPhoneButton(hover.userData.action);
+  }
+}
+
+function renderStereo() {
+  const size = renderer.getSize(new THREE.Vector2());
+  camera.aspect = size.x / size.y;
+  camera.updateProjectionMatrix();
+  stereoCamera.update(camera);
+  renderer.setScissorTest(true);
+  renderer.setScissor(0, 0, size.x / 2, size.y);
+  renderer.setViewport(0, 0, size.x / 2, size.y);
+  renderer.render(scene, stereoCamera.cameraL);
+  renderer.setScissor(size.x / 2, 0, size.x / 2, size.y);
+  renderer.setViewport(size.x / 2, 0, size.x / 2, size.y);
+  renderer.render(scene, stereoCamera.cameraR);
+  renderer.setScissorTest(false);
+  renderer.setViewport(0, 0, size.x, size.y);
+}
+
+// A tap anywhere presses the button looked at (the box's lever taps the screen).
+window.addEventListener("pointerup", () => {
+  if (phoneView?.hover) {
+    pressPhoneButton(phoneView.hover.userData.action);
+    phoneView.hoverSince = performance.now();
+  }
+});
+document.addEventListener("fullscreenchange", () => {
+  if (!document.fullscreenElement && phoneView) exitPhoneView();
+});
+
+// (getters copied as getters: Object.assign would call them now, before any model exists)
+Object.defineProperties(window.vrPymolDebug, Object.getOwnPropertyDescriptors({
+  get state() {
+    return captureState();
+  },
+  pdbText,
+  shareView,
+  viewLink,
+  captureView,
+  get viewOnly() {
+    return viewOnly;
+  },
+  enterPhoneView,
+  exitPhoneView,
+  get phoneView() {
+    if (!phoneView) return null;
+    return {
+      hover: phoneView.hover?.userData.action ?? null,
+      cameraForward: new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion).toArray(),
+    };
+  },
+  // point the phone's gaze at a button, as turning the head would
+  phoneLookAt(action) {
+    const button = phoneView.group.children.find((mesh) => mesh.userData.action === action);
+    phoneView.sensor = null;
+    camera.lookAt(button.getWorldPosition(new THREE.Vector3()));
+  },
+  phoneFrame: (time) => updatePhoneView(time),
+  get modelTransform() {
+    return {
+      position: currentModel.position.toArray(),
+      quaternion: currentModel.quaternion.toArray(),
+      scale: currentModel.scale.x,
+    };
+  },
+}));
+
 staticManifest = await detectStaticMode();
 if (staticManifest) setUpStaticControls(staticManifest);
 availableReps = repCheckboxes
@@ -4345,13 +4939,15 @@ availableReps.forEach((rep) => shownByRep.set(rep, new Set()));
 // trypsin and adds benzamidine beside it, ready to dock. Unknown names are
 // ignored. `add` takes several molecules, separated by commas.
 const linkParams = new URLSearchParams(window.location.search);
-const linkMolecule = linkParams.get("molecule");
+// a shared view (#view=...) names its own molecules, and wins over ?molecule=
+const shared = await viewFromAddress();
+const linkMolecule = shared ? shared.view.objects[0]?.[1] : linkParams.get("molecule");
 const offered = (select, molecule) => Array.from(select.options).some((o) => o.value === molecule);
 if (linkMolecule && offered(moleculeSelect, linkMolecule)) moleculeSelect.value = linkMolecule;
-const linkAdds = (linkParams.get("add") || "")
-  .split(",")
+const linkAdds = (shared ? shared.view.objects.slice(1).map(([, molecule]) => molecule) : (linkParams.get("add") || "").split(","))
   .map((molecule) => molecule.trim())
   .filter((molecule) => offered(addObjectSelect, molecule));
+if (shared && shared.view.frame > 1) frameSlider.value = shared.view.frame;
 
 if (staticManifest) {
   staticObjects = { mol: moleculeSelect.value };
@@ -4365,9 +4961,21 @@ if (staticManifest) {
 } else {
   await syncScene();
   refreshObjects();
-  if (linkMolecule && linkMolecule !== sceneObjects.mol) await applySelection();
+  const extras = Object.keys(sceneObjects).length > 1; // left by an earlier visitor
+  if (linkMolecule && (linkMolecule !== sceneObjects.mol || (shared && extras))) {
+    if (linkMolecule === sceneObjects.mol) {
+      // the server only starts afresh when the first molecule changes
+      await fetch("/api/scene?export=0&molecule=1crn");
+      if (linkMolecule === "1crn") await fetch("/api/scene?export=0&molecule=caffeine");
+    }
+    await applySelection();
+  }
   for (const molecule of linkAdds) {
     addObjectSelect.value = molecule;
     await addObject();
   }
+}
+if (shared) {
+  if (shared.locked) enterViewOnly();
+  await applyView(shared.view);
 }

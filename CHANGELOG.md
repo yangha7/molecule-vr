@@ -13,6 +13,11 @@ Version numbers follow [Semantic Versioning](https://semver.org). While the majo
 - `/api/layer` takes `object=` to export one object.
 - A link can open a scene: `?molecule=3ptb_trypsin&add=3ptb_benzamidine`.
 
+- Save coordinates as a PDB file, with every molecule where it was moved, in the frame of molecule 1.
+- Share a view as a link (and QR code) that holds the molecules, their poses, representations, colours, opacity, H-bonds, measurements, zoom and orientation. Student links are view only: walk around, turn and zoom, but change nothing.
+- A phone view for cardboard viewers: side-by-side stereo turned by the motion sensors, with gaze buttons to turn, zoom and return to the shared view.
+- The atom table carries B-factor, occupancy, HETATM flag and alternate location.
+
 ### Fixed
 - A molecule held in one hand trailed the hand by one frame (11 to 14 ms on a Quest): the controller's pose was read before three.js had updated it for the frame. Two-hand scaling had the same delay.
 

@@ -105,6 +105,23 @@ A link can open a docking example ready to go: add `?molecule=<first>&add=<secon
 
 On desktop, Shift+drag on a molecule moves it in the plane of the screen and Shift+Alt+drag turns it; the side panel's "docking" section offers the same choices as the menu.
 
+### Saving and sharing (for teaching)
+
+The side panel's "save and share" section:
+
+- **link for students (view only)**: copies a link, and shows it with a QR code to put on a slide. The link holds the whole view, compressed after `#view=`: the molecules and where each has been moved, what is shown in which representation, colours, opacity, hydrogens, H-bonds, measurements, zoom and orientation, and the background. Nothing is stored anywhere, so the link keeps working, also on the hosted build. A student who opens it can walk around, turn and zoom the whole scene, and press "back to the shared view", but cannot change anything: there is no menu, no selecting or measuring, no moving single molecules and no undo.
+- **link to keep editing**: the same view without the lock, to continue from later. In the headset, the menu's "save view" button puts this link in the address bar.
+- **save coordinates (PDB)**: downloads every loaded molecule where it now is, in the frame of molecule 1 (or of the first molecule) as its own file has it. After a docking, the receptor keeps its coordinates and the ligand is where it was put. Each molecule is a segment (`M1`, `M2`, ...), listed in `REMARK` lines. The hydrogens PyMOL added are not written.
+- **phone VR box (side-by-side view)**: see below.
+
+A view of a protein and a ligand with a few residues as sticks and a measurement makes a link of about 500 characters.
+
+### Phones and cardboard viewers
+
+Phones are not WebXR headsets: Safari on iPhone has no WebXR, and Chrome on Android no longer reliably offers a VR session without a headset. The page therefore has a phone mode of its own ("phone VR box" in the side panel, or in a student's panel): the scene is drawn twice, side by side, one image per eye, and the phone's motion sensors turn the view as the head turns. On an iPhone the browser first asks for access to the motion sensors.
+
+A phone tracks rotation only, not position: a student looks around but cannot walk around or lean in. Instead, a ring of buttons floats below the molecule: turn left, closer, back to the teacher's view, further, turn right, exit. A button is pressed by looking at it (the dot in the middle of the view) and tapping the screen, which the lever of most cardboard viewers does, or by keeping the dot on it for 1.5 s; held there, it keeps pressing every 1.5 s. Without a viewer, the phone shows the normal page, where one finger turns the molecule and two fingers zoom.
+
 ### Example: the hydrogen bonds of a base pair
 
 1. Choose the molecule `1bna` (a B-DNA dodecamer).
@@ -194,7 +211,7 @@ The last four are the two halves of PDB entries 3PTB and 101D, waters removed, m
 | --- | --- |
 | `GET /api/scene?molecule=&export=0&...` | Loads a molecule or updates display settings; returns the loaded objects and settings |
 | `GET /api/layer?rep=&color=&h=&object=` | glTF of one representation under one coloring scheme; `h=1` returns only the added hydrogens; `object` limits it to one loaded object (the page asks per object). Status 404 when PyMOL draws nothing for that representation, or for an unknown object |
-| `GET /api/atoms` | Atom table: `object`, `index`, `name`, `resn`, `resi`, `chain`, `element`, `coord` (`[x, y, z]` in Å, three decimals). Added hydrogens are not included |
+| `GET /api/atoms` | Atom table: `object`, `index`, `name`, `resn`, `resi`, `chain`, `element`, `coord` (`[x, y, z]` in Å, three decimals), and for writing PDB files `b`, `q` (occupancy), `het` (1 for a HETATM record) and `alt`. Added hydrogens are not included |
 | `GET /api/hydrogens` | Added hydrogens, in the same format plus `parent`, the `index` of the bonded N or O |
 | `GET /api/hbonds` | Rows `[object_a, index_a, object_b, index_b, hydrogen]`. `a` and `b` are the heavy atoms; where PyMOL reported the bond through a hydrogen, `a` is the donor and `hydrogen` is that hydrogen's `index`, otherwise `hydrogen` is null |
 | `GET`, `POST /api/objects`, `DELETE /api/objects/<name>` | List, add or remove additional objects. An added object keeps its file's coordinates; the page places it |
@@ -226,7 +243,7 @@ python -m pytest -q
 Expected output, with a run time of about 3 min on the development machine:
 
 ```
-106 passed in 170.85s (0:02:50)
+110 passed in 177.30s (0:02:57)
 ```
 
 The tests use pymol-open-source itself, without mocks, and drive the page in headless Chromium through Playwright. VR input is exercised in two ways: by calling the page's controller handlers directly, and, in `tests/test_static_site.py`, through Meta's Immersive Web Emulation Runtime, which presents an emulated Quest 3 to the page. That test downloads the emulator from esm.sh and therefore needs network access.
@@ -244,6 +261,8 @@ The tests use pymol-open-source itself, without mocks, and drive the page in hea
 ## Known limitations
 
 - **Physical headset.** [TK: confirm controller mapping, menu legibility, the system keyboard, and one-molecule-per-hand docking on a physical Meta Quest headset.] To date the VR interaction has been verified only in headless Chromium and the Quest 3 emulator, which provides no system keyboard.
+- **Phone view.** It has been checked in an emulated phone in Chromium, not yet on a real phone in a cardboard viewer. It draws the two images without correcting for the viewer's lens distortion, so the edges of the view look curved through cheap lenses; the middle, where the molecule is, is little affected.
+- **Long views.** A view with many residues in different representations or colours makes a longer link and a denser QR code, which is harder to scan from a projected slide.
 - **Docking is rigid.** Molecules move as rigid bodies; no bond rotates and no side chain moves. Contacts and clashes are geometric checks, not an energy or a docking score.
 - **Cut edges.** Where a cartoon, ribbon or surface is shown for some residues only, its edge follows triangle boundaries and is slightly ragged; PyMOL would draw an end cap.
 - **Bonds across a boundary.** Under a scheme that gives both atoms of a bond one color, PyMOL exports the bond as a single cylinder, which appears half drawn where only one of its two residues is shown.

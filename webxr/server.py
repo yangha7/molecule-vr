@@ -549,6 +549,11 @@ def atom_table(session: PymolSession, state: int = 1) -> list[dict]:
                     "chain": atom.chain,
                     "element": atom.symbol,
                     "coord": [round(c, 3) for c in atom.coord],
+                    # for writing a PDB file back out (see the page's "save PDB")
+                    "b": round(atom.b, 2),
+                    "q": round(atom.q, 2),
+                    "het": int(bool(atom.hetatm)),
+                    "alt": atom.alt,
                 }
             )
     return atoms
