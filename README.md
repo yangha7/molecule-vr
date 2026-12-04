@@ -223,10 +223,10 @@ The hosted build omits what needs PyMOL at view time: the nonbonded, nb_spheres,
 python -m pytest -q
 ```
 
-Expected output, with a run time of about 2.5 min on the development machine:
+Expected output, with a run time of about 3 min on the development machine:
 
 ```
-105 passed in 151.53s (0:02:31)
+106 passed in 170.85s (0:02:50)
 ```
 
 The tests use pymol-open-source itself, without mocks, and drive the page in headless Chromium through Playwright. VR input is exercised in two ways: by calling the page's controller handlers directly, and, in `tests/test_static_site.py`, through Meta's Immersive Web Emulation Runtime, which presents an emulated Quest 3 to the page. That test downloads the emulator from esm.sh and therefore needs network access.

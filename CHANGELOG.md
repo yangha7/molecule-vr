@@ -13,7 +13,11 @@ Version numbers follow [Semantic Versioning](https://semver.org). While the majo
 - `/api/layer` takes `object=` to export one object.
 - A link can open a scene: `?molecule=3ptb_trypsin&add=3ptb_benzamidine`.
 
+### Fixed
+- A molecule held in one hand trailed the hand by one frame (11 to 14 ms on a Quest): the controller's pose was read before three.js had updated it for the frame. Two-hand scaling had the same delay.
+
 ### Changed
+- While a molecule is held, the menu board's contact readout waits for the release (the label above molecule 2 stays live), so the large board texture is not redrawn during the motion.
 - The static bake runs each molecule in a fresh process (a VTK/OpenGL context leak made exports stall after about 300 in one process); `--keep` adds molecules to an existing build.
 - Each object is drawn from its own layers, so selection markers and hydrogen bonds ride with their molecule, and distances, angles and dihedrals between two molecules follow both and update their labels while a molecule is moved.
 - The server keeps added objects in their file's coordinates; the page places them side by side.

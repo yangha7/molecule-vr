@@ -496,3 +496,37 @@ def test_a_link_opens_a_docking_example_on_the_live_server(live_server):
         assert len(page.evaluate(f"() => {D}.dock")["polar"]) == 12
         assert errors == []
         browser.close()
+
+
+def test_a_held_molecule_follows_the_hand_in_the_same_frame(live_server):
+    """WebXR updates only `controller.matrix` before the animation loop runs;
+    the molecule must still move by the whole of this frame's hand motion,
+    not trail it by a frame."""
+    with sync_playwright() as p:
+        browser, page, errors = _open(p, live_server)
+        _load_pair(page, live_server, "3ptb_trypsin", "3ptb_benzamidine")
+        page.evaluate(f"() => {D}.setControllerHand(1, 'left')")
+
+        def xr_pose(x):
+            # as three.js's WebXRController.update does: matrix only
+            page.evaluate(
+                f"""() => {{
+                    const c = {D}.controllers[1];
+                    c.matrix.makeTranslation({x}, 1, -0.3);
+                    c.matrix.decompose(c.position, c.quaternion, c.scale);
+                    c.matrixWorldNeedsUpdate = true;
+                }}"""
+            )
+
+        xr_pose(0.3)
+        page.evaluate(f"() => {D}.onGrabStart(1)")
+        scale = page.evaluate(f"() => {D}.model.scale.x")
+        before = page.evaluate(f"() => {D}.objectCenter('3ptb_benzamidine')")
+        for step in range(1, 4):
+            xr_pose(0.3 + 0.02 * step)
+            page.evaluate(f"() => {D}.frame()")
+            now = page.evaluate(f"() => {D}.objectCenter('3ptb_benzamidine')")
+            assert now[0] - before[0] == pytest.approx(0.02 * step / scale, rel=1e-3)
+        page.evaluate(f"() => {D}.onGrabEnd(1)")
+        assert errors == []
+        browser.close()

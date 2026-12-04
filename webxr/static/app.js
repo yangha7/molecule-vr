@@ -1060,8 +1060,17 @@ function midpoint(a, b) {
   return new THREE.Vector3().addVectors(a, b).multiplyScalar(0.5);
 }
 
+// WebXR writes each controller's new pose into `controller.matrix` before
+// the animation loop runs, but three.js only recomputes `matrixWorld` while
+// rendering, after it. Read without this, a held molecule would follow the
+// hand one frame late -- 11 to 14 ms on a Quest, which reads as lag.
+function freshControllerMatrix(controller) {
+  controller.updateMatrixWorld(true);
+  return controller.matrixWorld;
+}
+
 function controllerPositions() {
-  return grabbers.map((c) => new THREE.Vector3().setFromMatrixPosition(c.matrixWorld));
+  return grabbers.map((c) => new THREE.Vector3().setFromMatrixPosition(freshControllerMatrix(c)));
 }
 
 function onGrabStart(event) {
@@ -1171,10 +1180,9 @@ function startObjectGrab(controller, name) {
   // one hand per molecule: a second grip on a held molecule does nothing
   if (Array.from(objectGrabs.values()).some((grab) => grab.name === name)) return;
   const root = objectRoots.get(name);
-  controller.updateMatrixWorld(true);
   const handStart = new THREE.Vector3();
   const handTurn = new THREE.Quaternion();
-  controller.matrixWorld.decompose(handStart, handTurn, new THREE.Vector3());
+  freshControllerMatrix(controller).decompose(handStart, handTurn, new THREE.Vector3());
   objectGrabs.set(controller, {
     name,
     handStart,
@@ -1216,7 +1224,7 @@ function updateObjectGrabs() {
   for (const [controller, grab] of objectGrabs) {
     const root = objectRoots.get(grab.name);
     if (!root) continue;
-    controller.matrixWorld.decompose(handNow, turnNow, new THREE.Vector3());
+    freshControllerMatrix(controller).decompose(handNow, turnNow, new THREE.Vector3());
     const worldTurn = turnNow.clone().multiply(grab.handTurn.clone().invert());
     const { shift, turn } = worldToModelMotion(handNow.clone().sub(grab.handStart), worldTurn);
     moveObject(root, grab.startPosition, grab.startQuaternion, shift, turn);
@@ -2010,10 +2018,13 @@ function updateDocking(time) {
     setClashAtoms(new Set((dockReport?.clashes ?? []).flatMap((clash) => [clash.a.sceneIndex, clash.b.sceneIndex])));
     dockHud.textContent = validPair() ? dockText(dockReport) || "contacts off" : "";
   }
-  // The menu board is a large texture: redrawn for the readout ten times a
-  // second at most, and always once more after the last change.
+  // The menu board is a large texture, slow to redraw and upload on a
+  // headset. While a molecule is held, the label above molecule 2 shows the
+  // readout live and the board waits for the release; otherwise the board is
+  // redrawn for it ten times a second at most, and always once more after
+  // the last change.
   const text = dockText(dockReport);
-  if (text !== dockMenuText && time - dockMenuRedrawAt > 100) {
+  if (objectGrabs.size === 0 && text !== dockMenuText && time - dockMenuRedrawAt > 100) {
     dockMenuText = text;
     dockMenuRedrawAt = time;
     requestSequenceRedraw();
@@ -3799,7 +3810,6 @@ window.vrPymolDebug = {
   },
   // one frame of the animation loop's work, for tests that move controllers
   frame() {
-    controllers.forEach((controller) => controller.updateMatrixWorld(true));
     updateTwoHandGrab();
     updateObjectGrabs();
     updateDocking(performance.now());
@@ -3818,6 +3828,14 @@ window.vrPymolDebug = {
   },
   get objectGrabs() {
     return Array.from(objectGrabs, ([controller, grab]) => [controllers.indexOf(controller), grab.name]);
+  },
+  // milliseconds one redraw of the menu board takes (drawing and GPU upload)
+  timeMenuRedraw() {
+    const start = performance.now();
+    drawSequence();
+    renderer.initTexture(seqTexture);
+    renderer.getContext().finish();
+    return performance.now() - start;
   },
   get clashAtoms() {
     return Array.from(clashAtomIds, (id) => describeAtom(sceneAtoms[id])).sort();
