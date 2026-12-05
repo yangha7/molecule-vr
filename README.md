@@ -109,7 +109,7 @@ On desktop, Shift+drag on a molecule moves it in the plane of the screen and Shi
 
 The side panel's "save and share" section:
 
-- **link for students (view only)**: copies a link, and shows it with a QR code to put on a slide. The link holds the whole view, compressed after `#view=`: the molecules and where each has been moved, what is shown in which representation, colours, opacity, hydrogens, H-bonds, measurements, zoom and orientation, and the background. Nothing is stored anywhere, so the link keeps working, also on the hosted build. A student who opens it can walk around, turn and zoom the whole scene, and press "back to the shared view", but cannot change anything: there is no menu, no selecting or measuring, no moving single molecules and no undo.
+- **link for students (view only)**: copies a link, and shows it with a QR code to put on a slide. The link holds the whole view, compressed after `#view=`: the molecules and where each has been moved, what is shown in which representation, colours, opacity, hydrogens, H-bonds, measurements, zoom and orientation, and the background. Nothing is stored anywhere, so the link keeps working, also on the hosted build. A student who opens it sees only the molecule, a "back to the shared view" button and "Enter VR"; they can walk around, turn and zoom the whole scene, but cannot change anything: there is no side panel or menu, no selecting or measuring, no moving single molecules and no undo.
 - **link to keep editing**: the same view without the lock, to continue from later. In the headset, the menu's "save view" button puts this link in the address bar.
 - **save coordinates (PDB)**: downloads every loaded molecule where it now is, in the frame of molecule 1 (or of the first molecule) as its own file has it. After a docking, the receptor keeps its coordinates and the ligand is where it was put. Each molecule is a segment (`M1`, `M2`, ...), listed in `REMARK` lines. The hydrogens PyMOL added are not written.
 - **phone VR box (side-by-side view)**: see below.
@@ -118,7 +118,7 @@ A view of a protein and a ligand with a few residues as sticks and a measurement
 
 ### Phones and cardboard viewers
 
-Phones are not WebXR headsets: Safari on iPhone has no WebXR, and Chrome on Android no longer reliably offers a VR session without a headset. The page therefore has a phone mode of its own ("phone VR box" in the side panel, or in a student's panel): the scene is drawn twice, side by side, one image per eye, and the phone's motion sensors turn the view as the head turns. On an iPhone the browser first asks for access to the motion sensors.
+Safari on iPhone has no WebXR. Chrome on Android does enter WebXR with a cardboard viewer (checked on a phone, 2026-12-04), and corrects for lens distortion there, but its WebXR view would give a view-only student no way to turn or zoom. The page therefore has a phone mode of its own, used on every phone, which the phone's "Enter VR" button opens; on a headset the same button enters WebXR, and on a computer "phone VR box" in the side panel previews the phone mode. In it, the scene is drawn twice, side by side, one image per eye, and the phone's motion sensors turn the view as the head turns. On an iPhone the browser first asks for access to the motion sensors.
 
 A phone tracks rotation only, not position: a student looks around but cannot walk around or lean in. Instead, a ring of buttons floats below the molecule: turn left, closer, back to the teacher's view, further, turn right, exit. A button is pressed by looking at it (the dot in the middle of the view) and tapping the screen, which the lever of most cardboard viewers does, or by keeping the dot on it for 1.5 s; held there, it keeps pressing every 1.5 s. Without a viewer, the phone shows the normal page, where one finger turns the molecule and two fingers zoom.
 
@@ -243,7 +243,7 @@ python -m pytest -q
 Expected output, with a run time of about 3 min on the development machine:
 
 ```
-110 passed in 177.30s (0:02:57)
+111 passed in 182.75s (0:03:02)
 ```
 
 The tests use pymol-open-source itself, without mocks, and drive the page in headless Chromium through Playwright. VR input is exercised in two ways: by calling the page's controller handlers directly, and, in `tests/test_static_site.py`, through Meta's Immersive Web Emulation Runtime, which presents an emulated Quest 3 to the page. That test downloads the emulator from esm.sh and therefore needs network access.

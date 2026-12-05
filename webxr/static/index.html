@@ -53,15 +53,28 @@
     }
     #sequence-canvas { display: block; width: 100%; cursor: pointer; touch-action: none; }
     @media (max-width: 600px) { #sequence-popout { right: 8px; } }
-    #share-section button, #viewer-section button { width: 100%; margin-top: 2px; }
+    #share-section button { width: 100%; margin-top: 2px; }
     #share-link { width: 100%; box-sizing: border-box; margin-top: 4px; font-family: monospace; font-size: 11px; }
     #share-qr svg { width: 100%; height: auto; margin-top: 4px; background: #fff; }
-    /* a view-only link: only the viewer's own panel is left */
-    body.view-only #controls > section:not(#viewer-section) { display: none; }
-    body.view-only #controls { bottom: auto; }
-    body.view-only #sequence-popout { display: none; }
+    /* a view-only link: the molecule, one small bar, and the way into VR */
+    body.view-only #controls, body.view-only #sequence-popout, body.view-only #hud { display: none; }
+    #student-bar {
+      position: fixed; top: 8px; right: 8px; z-index: 2; max-width: 60%;
+      font-family: monospace; font-size: 12px; color: #fff; text-align: right;
+    }
+    #student-bar button { font-family: monospace; font-size: 14px; padding: 8px 10px; }
+    #student-bar div { margin-top: 4px; opacity: 0.7; }
+    /* on a phone, "Enter VR" opens the side-by-side phone view, not WebXR */
+    #phone-enter {
+      display: none; position: absolute; bottom: 20px; left: calc(50% - 60px); width: 120px; z-index: 999;
+      padding: 12px 6px; border: 1px solid #fff; border-radius: 4px; background: rgba(0, 0, 0, 0.3);
+      color: #fff; font: normal 13px sans-serif; text-align: center; cursor: pointer;
+    }
+    body.phone-device #VRButton { display: none !important; }
+    body.phone-device #phone-enter { display: block; }
     /* the phone view fills the screen with the two eye images */
     body.phone-view #controls, body.phone-view #hud, body.phone-view #sequence-popout,
+    body.phone-view #student-bar, body.phone-view #phone-enter,
     body.phone-view #VRButton { display: none !important; }
   </style>
   <script type="importmap">
@@ -75,12 +88,6 @@
 <body>
   <div id="hud">loading...</div>
   <div id="controls">
-    <section id="viewer-section" hidden>
-      <h4>a view shared with you &mdash; look around, turn and zoom; nothing here can be changed</h4>
-      <button id="viewer-home" type="button">back to the shared view</button>
-      <button id="viewer-phone" type="button">phone VR box (side-by-side view)</button>
-      <div class="slow-hint">drag to turn, scroll or pinch to zoom; in a headset, grip to turn and the thumbstick to zoom</div>
-    </section>
     <section>
       <h4>molecule</h4>
       <select id="molecule-select">
@@ -249,6 +256,11 @@
       <button id="reset-view" type="button">reset view</button>
     </section>
   </div>
+  <div id="student-bar" hidden>
+    <button id="viewer-home" type="button">back to the shared view</button>
+    <div>drag to turn, pinch or scroll to zoom</div>
+  </div>
+  <button id="phone-enter" type="button">ENTER VR</button>
   <div id="sequence-popout" hidden><canvas id="sequence-canvas"></canvas></div>
   <script src="./vendor/qrcode.js"></script>
   <script type="module" src="./app.js"></script>

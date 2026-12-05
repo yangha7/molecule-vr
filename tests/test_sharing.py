@@ -187,9 +187,12 @@ def test_a_student_link_shows_but_does_not_change(site):
         browser, page, errors = _page(p, link)
         page.wait_for_function(f"() => {D}.viewOnly", timeout=30000)
         assert _same(page.evaluate(f"() => {D}.state")) == _same(state)
-        # only the viewer's panel is left
-        assert page.is_visible("#viewer-section")
-        assert not page.is_visible("#share-section") and not page.is_visible("#molecule-select")
+        # no side panel at all: the molecule, the "back" bar, and the way into VR
+        assert page.is_visible("#student-bar")
+        assert not page.is_visible("#controls")
+        # (a desktop keeps three.js's WebXR button, not the phone one)
+        assert page.evaluate(f"() => {D}.vrMode") != "phone"
+        assert page.is_visible("#VRButton") and not page.is_visible("#phone-enter")
         # no menu, no undo, no selecting, no taking the molecules apart
         page.evaluate(f"() => {D}.toggleSequencePanel()")
         assert page.evaluate(f"() => {D}.sequencePanel.visible") is False
@@ -246,8 +249,12 @@ def test_phone_view_looks_around_and_presses_buttons_by_gaze(site):
         )
         page.goto(site + PAIR, wait_until="networkidle")
         page.wait_for_function(f"() => {D} && !{D}.loading && Object.keys({D}.objects).length === 2", timeout=30000)
-        page.click("#phone-view")
+        # a phone's "Enter VR" is the phone view's
+        assert page.evaluate(f"() => {D}.vrMode") == "phone"
+        assert page.is_visible("#phone-enter") and not page.is_visible("#VRButton")
+        page.click("#phone-enter")
         page.wait_for_function(f"() => {D}.phoneView !== null")
+        assert not page.is_visible("#phone-enter")
         assert not page.is_visible("#controls")
 
         def view():
@@ -293,5 +300,31 @@ def test_phone_view_looks_around_and_presses_buttons_by_gaze(site):
         page.evaluate(f"() => {D}.exitPhoneView()")
         assert page.evaluate(f"() => {D}.phoneView") is None
         assert page.is_visible("#controls")
+        assert errors == []
+        browser.close()
+
+
+def test_a_student_on_a_phone_sees_the_molecule_and_enter_vr(site):
+    with sync_playwright() as p:
+        browser, page, errors = _page(p, site + PAIR)
+        link = page.evaluate(f"() => {D}.shareView(true)")
+        browser.close()
+
+        browser = p.chromium.launch()
+        context = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+        context.grant_permissions(["accelerometer", "gyroscope", "magnetometer"])
+        page = context.new_page()
+        page.on("pageerror", lambda exc: errors.append(str(exc)))
+        page.goto(link, wait_until="networkidle")
+        page.wait_for_function(f"() => {D} && {D}.viewOnly && !{D}.loading", timeout=30000)
+        assert not page.is_visible("#controls")
+        assert page.is_visible("#student-bar") and page.is_visible("#phone-enter")
+        # both fit on the screen without scrolling
+        for selector in ("#student-bar", "#phone-enter"):
+            box = page.locator(selector).bounding_box()
+            assert 0 <= box["y"] and box["y"] + box["height"] <= 844 and box["x"] + box["width"] <= 390
+        page.click("#phone-enter")
+        page.wait_for_function(f"() => {D}.phoneView !== null")
+        assert not page.is_visible("#student-bar")
         assert errors == []
         browser.close()

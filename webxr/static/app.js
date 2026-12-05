@@ -4382,7 +4382,7 @@ const VIEW_VERSION = 1;
 const shareSection = document.getElementById("share-section");
 const shareLinkField = document.getElementById("share-link");
 const shareQr = document.getElementById("share-qr");
-const viewerSection = document.getElementById("viewer-section");
+const studentBar = document.getElementById("student-bar");
 
 function pdbAtomName(atom) {
   const element = String(atom.element || "").trim();
@@ -4605,7 +4605,7 @@ function drawQr(link) {
 function enterViewOnly() {
   viewOnly = true;
   document.body.classList.add("view-only");
-  viewerSection.hidden = false;
+  studentBar.hidden = false;
   seqPanel.visible = false;
   setTool("select");
   setHandMode("together");
@@ -4650,9 +4650,33 @@ document.getElementById("share-student").addEventListener("click", () => shareVi
 document.getElementById("share-edit").addEventListener("click", () => shareView(false));
 document.getElementById("save-pdb").addEventListener("click", savePdb);
 document.getElementById("viewer-home").addEventListener("click", resetView);
-for (const id of ["phone-view", "viewer-phone"]) {
+for (const id of ["phone-view", "phone-enter"]) {
   document.getElementById(id).addEventListener("click", () => enterPhoneView());
 }
+
+// --- which way into VR ---
+//
+// A headset (Quest, a PC headset, Vision Pro) enters WebXR through
+// three.js's "Enter VR" button. A phone gets the side-by-side phone view
+// instead, through a button of the same look in the same place: iPhones
+// have no WebXR at all, and Chrome on Android's WebXR mode, though it
+// works, gives a view-only student no way to turn or zoom. Headset
+// browsers are named explicitly, as the Quest's has said "Android".
+async function vrModeOfDevice() {
+  const agent = navigator.userAgent;
+  const headsetBrowser = /OculusBrowser|Quest|Pico|Wolvic/i.test(agent);
+  let webxr = false;
+  try {
+    webxr = Boolean(await navigator.xr?.isSessionSupported("immersive-vr"));
+  } catch {
+    webxr = false;
+  }
+  if (webxr && (headsetBrowser || !/Android/i.test(agent))) return "webxr";
+  if (navigator.maxTouchPoints > 0) return "phone";
+  return webxr ? "webxr" : "none";
+}
+
+let vrMode = "none";
 
 // --- phone viewer: side-by-side stereo for a cardboard box ---
 //
@@ -4896,6 +4920,9 @@ Object.defineProperties(window.vrPymolDebug, Object.getOwnPropertyDescriptors({
   get state() {
     return captureState();
   },
+  get vrMode() {
+    return vrMode;
+  },
   pdbText,
   shareView,
   viewLink,
@@ -4927,6 +4954,9 @@ Object.defineProperties(window.vrPymolDebug, Object.getOwnPropertyDescriptors({
     };
   },
 }));
+
+vrMode = await vrModeOfDevice();
+document.body.classList.toggle("phone-device", vrMode === "phone");
 
 staticManifest = await detectStaticMode();
 if (staticManifest) setUpStaticControls(staticManifest);

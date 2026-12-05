@@ -16,6 +16,7 @@ Version numbers follow [Semantic Versioning](https://semver.org). While the majo
 - Save coordinates as a PDB file, with every molecule where it was moved, in the frame of molecule 1.
 - Share a view as a link (and QR code) that holds the molecules, their poses, representations, colours, opacity, H-bonds, measurements, zoom and orientation. Student links are view only: walk around, turn and zoom, but change nothing.
 - A phone view for cardboard viewers: side-by-side stereo turned by the motion sensors, with gaze buttons to turn, zoom and return to the shared view.
+- "Enter VR" chooses by device: WebXR on a headset, the phone view on any phone. A student link on a phone shows only the molecule, "back to the shared view" and "Enter VR".
 - The atom table carries B-factor, occupancy, HETATM flag and alternate location.
 
 ### Fixed
