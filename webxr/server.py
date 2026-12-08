@@ -13,7 +13,8 @@ from pymol import util
 
 from pymol_bridge.mesh_export import export_wrl
 from pymol_bridge.session import PymolSession
-from vr_pymol.glb_pack import has_geometry
+from vr_pymol.density import segments_from_wrl
+from vr_pymol.glb_pack import has_geometry, lines_glb
 from vr_pymol.gltf_export import export_gltf
 from vr_pymol.mesh_loader import load_actors
 from webxr.dev_cert import ensure_dev_cert
@@ -57,6 +58,23 @@ PYMOL_DEFAULT_SIZES = {"stick_radius": 0.25, "sphere_scale": 1.0}
 ADDED_H = "added_h"
 # Representations a hydrogens-only layer exists for: the ones that draw atoms.
 HYDROGEN_REPS = ("sticks", BALL_AND_STICK, "spheres", "lines")
+
+# Electron density, for now simulated: PyMOL computes the map a crystal of
+# the model alone would give (`map_new`, Gaussian atoms, their B-factors
+# applied) at this resolution, on a grid of this spacing. Both are typical of
+# a well-determined protein structure and its map. Angstroms.
+DENSITY_RESOLUTION = 2.0
+DENSITY_GRID = 0.7
+# Mesh is kept within this distance of the object's atoms (PyMOL's `carve`).
+DENSITY_CARVE = 2.0
+# Contour levels the page offers, in sigma: the map's standard deviations
+# above its mean. The static build bakes one file per level.
+DENSITY_LEVELS = (1.0, 1.5, 2.0, 3.0)
+DENSITY_LEVEL_RANGE = (0.2, 10.0)
+# B-factor (A^2) assumed, for the map only, for atoms whose file gives none:
+# a model-built small molecule such as the caffeine fixture has B = 0
+# throughout, and PyMOL makes no usable map from that.
+DENSITY_DEFAULT_B = 20.0
 
 DEFAULT_MOLECULE = "1crn"
 DEFAULT_REP = "cartoon"
@@ -481,6 +499,73 @@ def api_layer():
         with open(GLTF_PATH, "rb") as f:
             data = f.read()
     response = Response(data, mimetype="model/gltf+json")
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def density_mesh(session, object_name, level, state=1):
+    """The simulated electron density of one object, contoured at `level`
+    sigma, as `(points, segments)` in Angstroms in the object's file frame
+    (see `vr_pymol.density`). Caller must hold `_lock`.
+
+    The map is of the object's heavy atoms as they are in its file; the
+    hydrogens PyMOL added are left out, as they are from a crystallographic
+    model; atoms with no B-factor are given `DENSITY_DEFAULT_B` for the map.
+    PyMOL normalizes the map (mean 0, standard deviation 1 over its
+    box), so `level` is in sigma, as for a map read from a file. The map and
+    mesh objects are removed again: nothing else in the session changes.
+    """
+    cmd = session.cmd
+    atoms = f"{object_name} and not {_added_h(session)}"
+    state = max(1, min(state, cmd.count_states(object_name)))
+    cmd.delete("_density*")
+    b_factors = []
+    cmd.iterate(atoms, "b_factors.append(b)", space={"b_factors": b_factors})
+    try:
+        if any(b <= 0 for b in b_factors):
+            cmd.alter(atoms, "b = b if b > 0 else default", space={"default": DENSITY_DEFAULT_B})
+        cmd.map_new(
+            "_density_map", "gaussian", DENSITY_GRID, atoms, DENSITY_CARVE + 1.0,
+            state=state, normalize=1, resolution=DENSITY_RESOLUTION,
+        )
+        cmd.isomesh("_density_mesh", "_density_map", level, atoms, carve=DENSITY_CARVE, state=state)
+        cmd.hide("everything")
+        cmd.show("mesh", "_density_mesh")
+        cmd.frame(state)
+        os.makedirs(SCENE_DIR, exist_ok=True)
+        wrl_path = os.path.join(SCENE_DIR, "density.wrl")
+        export_wrl(session, wrl_path)
+        points, segments = segments_from_wrl(wrl_path)
+        os.remove(wrl_path)  # hundreds of MB for a large structure
+    finally:
+        cmd.delete("_density*")
+        remaining = iter(b_factors)  # the B-factors as the file has them
+        cmd.alter(atoms, "b = next(remaining)", space={"remaining": remaining, "next": next})
+    return points, segments
+
+
+@app.route("/api/density")
+def api_density():
+    """Simulated electron density of one object as a mesh: a binary glTF of
+    line segments (see `vr_pymol.glb_pack.lines_glb`).
+
+    `object` is a loaded object's name; `level` the contour level in sigma
+    (default 1.0). 404 for an unknown object, or when there is nothing to
+    contour at that level.
+    """
+    name = request.args.get("object", "mol")
+    if name not in _objects:
+        return jsonify({"ok": False, "error": f"no such object {name!r}"}), 404
+    level = request.args.get("level", type=float, default=DENSITY_LEVELS[0])
+    low, high = DENSITY_LEVEL_RANGE
+    if not low <= level <= high:
+        return jsonify({"ok": False, "error": f"level must be between {low} and {high} sigma"}), 400
+    with _lock:
+        session = _get_session()
+        points, segments = density_mesh(session, name, level, _display_settings["frame"])
+    if len(segments) == 0:
+        return jsonify({"ok": False, "error": f"no density at {level} sigma"}), 404
+    response = Response(lines_glb(points, segments), mimetype="model/gltf-binary")
     response.headers["Cache-Control"] = "no-store"
     return response
 

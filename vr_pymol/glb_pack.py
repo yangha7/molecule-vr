@@ -94,6 +94,99 @@ def has_geometry(gltf_path):
     return bool(gltf.get("meshes")) and bool(gltf.get("buffers"))
 
 
+LINES = 1  # glTF primitive mode: every two indices are one line segment
+
+
+def lines_glb(points, segments):
+    """A binary glTF holding line segments, as bytes.
+
+    `points` is (N, 3) in Angstroms and `segments` (M, 2) indices into it
+    (see `vr_pymol.density`). Positions are stored the way `pack_glb` stores
+    them: normalized int16 under a node that scales and moves them back, so
+    coordinates in the page are the atoms' own to about 1e-3 Angstrom. There
+    are no colors or normals; the page gives the lines their color.
+    """
+    points = np.asarray(points, np.float32)
+    segments = np.asarray(segments)
+    lo, hi = points.min(axis=0), points.max(axis=0)
+    center = (lo + hi) / 2
+    half = float(max((hi - lo).max() / 2, 1e-6))
+    q = np.round((points - center) / half * 32767).astype(np.int16)
+    q4 = np.zeros((len(q), 4), np.int16)
+    q4[:, :3] = q
+
+    out = _Builder()
+    pos_acc = out.accessor(
+        bufferView=out.add(q4, ARRAY_BUFFER, byte_stride=8),
+        componentType=5122,
+        normalized=True,
+        count=len(q),
+        type="VEC3",
+        min=q.min(axis=0).astype(int).tolist(),
+        max=q.max(axis=0).astype(int).tolist(),
+    )
+    if len(points) < 65536:
+        idx, ctype = segments.astype(np.uint16), 5123
+    else:
+        idx, ctype = segments.astype(np.uint32), 5125
+    idx_acc = out.accessor(
+        bufferView=out.add(idx.reshape(-1), ELEMENT_ARRAY_BUFFER),
+        componentType=ctype,
+        count=int(idx.size),
+        type="SCALAR",
+    )
+    binary = b"".join(out.chunks)
+    binary += b"\0" * ((-len(binary)) % 4)
+    doc = {
+        "asset": {"version": "2.0", "generator": "vrpymol glb_pack"},
+        "extensionsUsed": ["KHR_mesh_quantization"],
+        "extensionsRequired": ["KHR_mesh_quantization"],
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0, "translation": center.tolist(), "scale": [half] * 3}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": pos_acc}, "indices": idx_acc, "mode": LINES}]}],
+        "accessors": out.accessors,
+        "bufferViews": out.views,
+        "buffers": [{"byteLength": len(binary)}],
+    }
+    json_chunk = json.dumps(doc, separators=(",", ":")).encode()
+    json_chunk += b" " * ((-len(json_chunk)) % 4)
+    total = 12 + 8 + len(json_chunk) + 8 + len(binary)
+    return b"".join(
+        [
+            struct.pack("<III", 0x46546C67, 2, total),
+            struct.pack("<II", len(json_chunk), 0x4E4F534A),
+            json_chunk,
+            struct.pack("<II", len(binary), 0x004E4942),
+            binary,
+        ]
+    )
+
+
+def read_lines_glb(data):
+    """`(points, segments)` back out of `lines_glb`'s bytes, points in
+    Angstroms. For tests and checks."""
+    json_length = struct.unpack_from("<I", data, 12)[0]
+    doc = json.loads(data[20 : 20 + json_length])
+    binary = data[20 + json_length + 8 :]
+    prim = doc["meshes"][0]["primitives"][0]
+
+    def array(accessor_index, dtype, width):
+        accessor = doc["accessors"][accessor_index]
+        view = doc["bufferViews"][accessor["bufferView"]]
+        stride = view.get("byteStride", width * np.dtype(dtype).itemsize)
+        raw = np.frombuffer(binary, np.uint8, view["byteLength"], view["byteOffset"])
+        rows = raw.reshape(accessor["count"], stride)[:, : width * np.dtype(dtype).itemsize]
+        return np.ascontiguousarray(rows).view(dtype).reshape(accessor["count"], width)
+
+    node = doc["nodes"][0]
+    q = array(prim["attributes"]["POSITION"], np.int16, 3).astype(np.float64)
+    points = q / 32767 * node["scale"][0] + np.array(node["translation"])
+    index_type = _DTYPES[doc["accessors"][prim["indices"]]["componentType"]]
+    segments = array(prim["indices"], index_type, 1).reshape(-1, 2)
+    return points, segments
+
+
 def pack_glb(gltf_path, glb_path):
     gltf, accessor = _read_gltf(gltf_path)
     out = _Builder()

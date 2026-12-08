@@ -916,7 +916,10 @@ function hideEverything(residues) {
   for (const keys of shownByRep.values()) {
     for (const residue of residues) keys.delete(residue.key);
   }
+  for (const residue of residues) densityKeys.delete(residue.key);
   representationChanged();
+  ensureDensity();
+  syncDensityControls();
   // bonds can only be showing if their list is loaded, so this is
   // immediate and part of the same undo step
   if (shownHbonds.size > 0 && hbondPairs) applyHbondsShown(hbondPairs, residues, false);
@@ -931,6 +934,7 @@ async function syncScene() {
   sceneChangePending = false;
   staleLayers.push(...layers.values());
   layers.clear();
+  dropDensityMeshes(); // contoured for the scene that is being replaced
   let atoms;
   let objects;
   if (staticManifest) {
@@ -951,6 +955,8 @@ async function syncScene() {
   setSceneAtoms(atoms, objects);
   if (newMolecule) dockingObjectsChanged();
   representationChanged();
+  ensureDensity();
+  syncDensityControls();
   posesChanged();
   if (hydrogenKeys.size > 0) await loadHydrogens();
   refreshHbonds();
@@ -1804,6 +1810,243 @@ hbondCheckbox.addEventListener("change", () => {
   setHbondsShown(targetResidues(), hbondCheckbox.checked);
 });
 
+// --- electron density ---
+//
+// A map contoured as a mesh of lines ("chicken wire"), one mesh per object,
+// in the object's own frame so it moves with it. PyMOL makes the map and
+// contours it (`/api/density`, or a file baked per molecule and level for
+// the static build); for now the map is simulated from the model. The
+// browser decides which part of the mesh is drawn: "show" adds the density
+// around the target residues, "hide" removes it, by the same
+// selection-or-everything rule as the representations. A piece of mesh
+// belongs to the residue of the atom nearest its midpoint, which is what
+// PyMOL's `carve` around a selection amounts to.
+//
+// The contour level is one setting for the whole scene, in sigma. Changing
+// it fetches the mesh for the new level; the old one stays on screen until
+// the new one has arrived.
+
+const densityCheckbox = document.getElementById("show-density");
+const densityLevelSelect = document.getElementById("density-level");
+const densitySection = document.getElementById("density-section");
+const DENSITY_COLOR = 0x5aa8ff; // the blue a 2mFo-DFc map is usually drawn in
+const DENSITY_MATERIAL = new THREE.LineBasicMaterial({ color: DENSITY_COLOR });
+
+let densityLevels = [1, 1.5, 2, 3]; // sigma; the static build lists the ones it has baked
+let densityLevel = 1;
+const densityKeys = new Set(); // residue keys whose density is shown
+// object name -> {level, state: "loading"|"ready", root, mesh, source, owner, index, visible, previous}
+const densityMeshes = new Map();
+
+function densityLabel(level) {
+  return `${level.toFixed(1)}σ`;
+}
+
+function densityUrl(object, level) {
+  if (staticManifest) {
+    return staticManifest.density?.files?.[`${sceneObjects[object]}|${level.toFixed(1)}`] || null;
+  }
+  // cache-bust: the server contours on every request
+  return `/api/density?object=${encodeURIComponent(object)}&level=${level}&t=${Date.now()}`;
+}
+
+function disposeDensity(entry) {
+  if (!entry) return;
+  disposeDensity(entry.previous);
+  entry.previous = null;
+  if (!entry.root) return;
+  entry.root.parent?.remove(entry.root);
+  entry.root.traverse((object) => object.geometry?.dispose()); // the material is shared
+  entry.root = null;
+}
+
+function dropDensityMeshes() {
+  for (const entry of densityMeshes.values()) disposeDensity(entry);
+  densityMeshes.clear();
+}
+
+function anyDensityLoading() {
+  return Array.from(densityMeshes.values()).some((entry) => entry.state === "loading");
+}
+
+// Draw the pieces of one mesh that belong to residues whose density is shown.
+function applyDensityMask(object, entry) {
+  if (!entry || entry.state !== "ready") return;
+  const mask = new Uint8Array(allResidues.length);
+  for (const key of densityKeys) {
+    const residue = residueByKey.get(key);
+    if (residue && residue.object === object) mask[residue.ordinal] = 1;
+  }
+  const out = entry.index.array;
+  let count = 0;
+  for (let s = 0; s < entry.owner.length; s++) {
+    const ordinal = entry.owner[s];
+    if (ordinal < 0 || !mask[ordinal]) continue;
+    out[count++] = entry.source[2 * s];
+    out[count++] = entry.source[2 * s + 1];
+  }
+  entry.index.needsUpdate = true;
+  entry.mesh.geometry.setDrawRange(0, count);
+  entry.mesh.visible = count > 0;
+  entry.visible = count / 2;
+}
+
+// No mesh for this object at this level: its density is switched back off.
+function densityMissing(object, entry, message) {
+  if (densityMeshes.get(object) !== entry) return;
+  const previous = entry.previous;
+  entry.previous = null;
+  if (previous) densityMeshes.set(object, previous); // what is on screen stays in use
+  else densityMeshes.delete(object);
+  for (const key of Array.from(densityKeys)) {
+    if (objectOfKey(key) === object) densityKeys.delete(key);
+  }
+  if (previous) densityLevel = previous.level;
+  hud.textContent = message;
+  historyAmend = true; // not something the user did
+  densityChanged();
+}
+
+function loadDensity(object, level) {
+  const previous = densityMeshes.get(object) || null;
+  if (previous) {
+    // only one older mesh is kept on screen while a new one loads
+    disposeDensity(previous.previous);
+    previous.previous = null;
+  }
+  const entry = {
+    level,
+    state: "loading",
+    root: null,
+    previous: previous?.state === "ready" ? previous : null,
+    visible: 0,
+  };
+  if (previous && !entry.previous) disposeDensity(previous);
+  densityMeshes.set(object, entry);
+  const molecule = sceneObjects[object] ?? object;
+  const url = densityUrl(object, level);
+  if (!url) {
+    densityMissing(object, entry, `no density map for ${molecule} at ${densityLabel(level)} in this build`);
+    return;
+  }
+  hud.textContent = `loading density of ${molecule} at ${densityLabel(level)} ...`;
+  loader.load(
+    url,
+    (gltf) => {
+      // the scene or the level moved on while this downloaded
+      if (densityMeshes.get(object) !== entry || !objectRoots.has(object)) return;
+      let mesh = null;
+      gltf.scene.traverse((child) => {
+        if (child.isLineSegments && !mesh) mesh = child;
+      });
+      if (!mesh?.geometry.index) {
+        densityMissing(object, entry, `the density map of ${molecule} could not be read`);
+        return;
+      }
+      gltf.scene.updateMatrixWorld(true); // not yet in the scene, so "world" is the atom frame
+      const position = mesh.geometry.attributes.position;
+      const source = mesh.geometry.index.array;
+      const grid = getAtomGrids(object).all;
+      const owner = new Int32Array(source.length / 2); // residue ordinal of each segment
+      const a = new THREE.Vector3();
+      const b = new THREE.Vector3();
+      for (let s = 0; s < owner.length; s++) {
+        a.fromBufferAttribute(position, source[2 * s]).applyMatrix4(mesh.matrixWorld);
+        b.fromBufferAttribute(position, source[2 * s + 1]).applyMatrix4(mesh.matrixWorld);
+        const atom =
+          grid.atoms.length > 0 ? nearestAtom(grid, (a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2) : null;
+        owner[s] = atom ? residueByKey.get(residueKey(atom)).ordinal : -1;
+      }
+      mesh.material = DENSITY_MATERIAL;
+      mesh.raycast = () => {}; // pointing goes through the mesh to the atoms inside
+      entry.mesh = mesh;
+      entry.source = source;
+      entry.owner = owner;
+      entry.index = new THREE.BufferAttribute(new source.constructor(source.length), 1);
+      mesh.geometry.setIndex(entry.index);
+      entry.root = gltf.scene;
+      entry.root.name = `density-${object}`;
+      objectRoots.get(object).add(entry.root);
+      entry.state = "ready";
+      disposeDensity(entry.previous);
+      entry.previous = null;
+      applyDensityMask(object, entry);
+      hud.textContent = `density of ${molecule} at ${densityLabel(level)}: ${owner.length} segments`;
+      requestSequenceRedraw();
+    },
+    undefined,
+    (error) => {
+      console.warn("no density:", error);
+      densityMissing(object, entry, `no density for ${molecule} at ${densityLabel(level)}`);
+    },
+  );
+}
+
+// Bring the meshes in line with the state: fetch the ones now needed (a new
+// object, a new level), and re-mask the ones already there.
+function ensureDensity() {
+  const wanted = new Set(Array.from(densityKeys, objectOfKey));
+  for (const [object, entry] of densityMeshes) {
+    applyDensityMask(object, entry);
+    applyDensityMask(object, entry.previous);
+  }
+  if (sceneChangePending) return; // the scene is about to be replaced
+  for (const object of wanted) {
+    if (!objectRoots.has(object)) continue;
+    const entry = densityMeshes.get(object);
+    if (!entry || entry.level !== densityLevel) loadDensity(object, densityLevel);
+  }
+}
+
+function syncDensityControls() {
+  densityCheckbox.checked = densityKeys.size > 0;
+  densityCheckbox.indeterminate = densityKeys.size > 0 && densityKeys.size < allResidues.length;
+  densityLevelSelect.value = String(densityLevel);
+}
+
+function densityChanged() {
+  scheduleHistoryCommit();
+  ensureDensity();
+  syncDensityControls();
+  requestSequenceRedraw();
+}
+
+function setDensityShown(residues, shown) {
+  for (const residue of residues) {
+    if (shown) densityKeys.add(residue.key);
+    else densityKeys.delete(residue.key);
+  }
+  densityChanged();
+}
+
+function setDensityLevel(level) {
+  if (!densityLevels.includes(level) || level === densityLevel) return;
+  densityLevel = level;
+  densityChanged();
+}
+
+function setUpDensityControls() {
+  if (staticManifest) densityLevels = staticManifest.density?.levels ?? [];
+  if (densityLevels.length === 0) {
+    densitySection.hidden = true; // a build baked without density
+    return;
+  }
+  if (!densityLevels.includes(densityLevel)) densityLevel = densityLevels[0];
+  densityLevelSelect.innerHTML = "";
+  for (const level of densityLevels) {
+    const option = document.createElement("option");
+    option.value = String(level);
+    option.textContent = `${level.toFixed(1)} σ`;
+    densityLevelSelect.append(option);
+  }
+  syncDensityControls();
+}
+
+densityCheckbox.addEventListener("change", () => {
+  setDensityShown(targetResidues(), densityCheckbox.checked);
+});
+densityLevelSelect.addEventListener("change", () => setDensityLevel(Number(densityLevelSelect.value)));
+
 // --- docking: contacts between molecule 1 and molecule 2, live ---
 //
 // Whenever either molecule moves, every heavy atom of molecule 2 is checked
@@ -2223,7 +2466,7 @@ function setSceneAtoms(atoms, objects) {
     return objects[objectName] !== sceneObjects[objectName] || !residueByKey.has(key);
   };
   const keySets = [selectedKeys, ...groups.map((group) => group.keys)];
-  for (const keys of [...keySets, residueColor, residueOpacity, residueScheme, hydrogenKeys]) {
+  for (const keys of [...keySets, residueColor, residueOpacity, residueScheme, hydrogenKeys, densityKeys]) {
     for (const key of Array.from(keys.keys())) {
       if (isStale(key)) keys.delete(key);
     }
@@ -2619,6 +2862,8 @@ function captureState() {
     opacity: Array.from(residueOpacity),
     hbonds: Array.from(shownHbonds),
     hydrogens: Array.from(hydrogenKeys),
+    density: Array.from(densityKeys),
+    densityLevel,
     groups: groups.map((group) => ({ name: group.name, keys: Array.from(group.keys) })),
     activeGroup: activeGroup ? activeGroup.name : null,
     measurements: measurements.map((m) => ({
@@ -2652,6 +2897,8 @@ function restoreState(state) {
   activeGroup = groups.find((group) => group.name === state.activeGroup) || null;
   refill(shownHbonds, state.hbonds);
   refill(hydrogenKeys, state.hydrogens || []);
+  refill(densityKeys, state.density || []); // (absent from links made before density existed)
+  if (densityLevels.includes(state.densityLevel)) densityLevel = state.densityLevel;
   for (const [name, pose] of Object.entries(state.poses || {})) {
     const root = objectRoots.get(name);
     if (root) setPose(root, new THREE.Matrix4().fromArray(pose));
@@ -2678,6 +2925,8 @@ function restoreState(state) {
   groupsChanged();
   selectionChanged();
   representationChanged(); // re-masks, repaints and re-fades every layer
+  ensureDensity();
+  syncDensityControls();
   // the bond list may not be loaded yet if the scene was reloaded since
   Promise.all([
     shownHbonds.size > 0 ? loadHbondPairs() : null,
@@ -2917,19 +3166,23 @@ function menuButtons() {
     { kind: "redo", label: "redo" },
   ]);
 
-  const slots = availableReps.length + 3; // plus "H atoms", "h-bonds", and "everything" on the hide row
+  const hasDensity = densityLevels.length > 0;
+  // plus "H atoms", "h-bonds", "density", and "everything" on the hide row
+  const slots = availableReps.length + 3 + (hasDensity ? 1 : 0);
   const repWidth = (right - left + SEQ_BUTTON_GAP) / slots - SEQ_BUTTON_GAP;
   rowLabel("show", SEQ_ROW_SHOW);
   place(left, SEQ_ROW_SHOW, repWidth, [
     ...availableReps.map((rep) => ({ kind: "show", rep, label: repLabel(rep) })),
     { kind: "showHydrogens", label: "H atoms" },
     { kind: "showHbonds", label: "h-bonds" },
+    ...(hasDensity ? [{ kind: "showDensity", label: "density" }] : []),
   ]);
   rowLabel("hide", SEQ_ROW_HIDE);
   place(left, SEQ_ROW_HIDE, repWidth, [
     ...availableReps.map((rep) => ({ kind: "hide", rep, label: repLabel(rep) })),
     { kind: "hideHydrogens", label: "H atoms" },
     { kind: "hideHbonds", label: "h-bonds" },
+    ...(hasDensity ? [{ kind: "hideDensity", label: "density" }] : []),
     { kind: "hideAll", label: "everything" },
   ]);
 
@@ -2955,9 +3208,16 @@ function menuButtons() {
   place(x + 8, SEQ_ROW_COLOR, right - x - 8, [{ kind: "unpaint", label: "reset" }]);
 
   rowLabel("opacity", SEQ_ROW_OPACITY);
-  place(left, SEQ_ROW_OPACITY, 76, OPACITY_LABELS.map(
+  x = place(left, SEQ_ROW_OPACITY, 76, OPACITY_LABELS.map(
     (label, level) => ({ kind: "opacity", level, label }),
   ));
+  if (hasDensity) {
+    // the contour level of the density, for the whole scene
+    rowLabel("density at", SEQ_ROW_OPACITY, x + 14);
+    place(x + 14 + 104, SEQ_ROW_OPACITY, 76, densityLevels.map(
+      (level) => ({ kind: "densityLevel", level, label: densityLabel(level) }),
+    ));
+  }
 
   rowLabel("groups", SEQ_ROW_GROUPS);
   x = place(left, SEQ_ROW_GROUPS, 76, [
@@ -3043,6 +3303,12 @@ function describeAction(action) {
       return `show the polar hydrogens (on N and O) of ${describeTarget()}`;
     case "hideHydrogens":
       return `hide the hydrogens of ${describeTarget()}`;
+    case "showDensity":
+      return `show the electron density (simulated, ${densityLabel(densityLevel)}) around ${describeTarget()}`;
+    case "hideDensity":
+      return `hide the electron density around ${describeTarget()}`;
+    case "densityLevel":
+      return `contour the density at ${action.level.toFixed(1)} sigma (higher: only the strongest density)`;
     case "showHbonds":
       return `show H-bonds of ${describeTarget()}`;
     case "hideHbonds":
@@ -3126,6 +3392,15 @@ function runMenuAction(action) {
       break;
     case "hideHydrogens":
       setHydrogensShown(targetResidues(), false);
+      break;
+    case "showDensity":
+      setDensityShown(targetResidues(), true);
+      break;
+    case "hideDensity":
+      setDensityShown(targetResidues(), false);
+      break;
+    case "densityLevel":
+      setDensityLevel(action.level);
       break;
     case "showHbonds":
       setHbondsShown(targetResidues(), true);
@@ -3263,7 +3538,7 @@ function drawSequence() {
   let status;
   if (seqHover?.residue) status = describeResidue(seqHover.residue);
   else if (seqHover?.action) status = describeAction(seqHover.action);
-  else if (anyLayerLoading()) status = "loading ...";
+  else if (anyLayerLoading() || anyDensityLoading()) status = "loading ...";
   else if (TOOL_ATOM_COUNT[toolMode]) {
     // while measuring: the atom the trigger would pick, else progress so far
     status = hoverAtom
@@ -3336,6 +3611,8 @@ function drawSequence() {
         (action.kind === "show" && target.some((r) => shownByRep.get(action.rep).has(r.key))) ||
         (action.kind === "showHbonds" && shownHbonds.size > 0) ||
         (action.kind === "showHydrogens" && target.some((r) => hydrogenKeys.has(r.key))) ||
+        (action.kind === "showDensity" && target.some((r) => densityKeys.has(r.key))) ||
+        (action.kind === "densityLevel" && action.level === densityLevel) ||
         (action.kind === "tool" && action.tool === toolMode) ||
         (action.kind === "scheme" && target.some((r) => schemeOfKey(r.key) === action.scheme)) ||
         (action.kind === "opacity" &&
@@ -3690,6 +3967,7 @@ window.vrPymolDebug = {
         it.action.kind === kind &&
         (it.action.rep ??
           it.action.tool ??
+          it.action.level ??
           it.action.chain?.key ??
           it.action.group?.name ??
           it.action.mode ??
@@ -3794,6 +4072,37 @@ window.vrPymolDebug = {
         .filter((pair) => shownHbonds.has(pair.key))
         .map((pair) => [describeAtom(pair.a), describeAtom(pair.b)]),
     };
+  },
+  // electron density around the selection (or everything)
+  showDensity: () => setDensityShown(targetResidues(), true),
+  hideDensity: () => setDensityShown(targetResidues(), false),
+  setDensityLevel,
+  get density() {
+    const entries = Array.from(densityMeshes.values());
+    return {
+      level: densityLevel,
+      levels: [...densityLevels],
+      shownFor: densityKeys.size,
+      loading: anyDensityLoading(),
+      // line segments: in the meshes loaded, and of those the ones drawn
+      segments: entries.reduce((sum, entry) => sum + (entry.owner?.length ?? 0), 0),
+      visible: entries.reduce((sum, entry) => sum + (entry.visible ?? 0), 0),
+      meshLevels: Object.fromEntries(Array.from(densityMeshes, ([object, entry]) => [object, entry.level])),
+    };
+  },
+  // {min, max} corner of the drawn part of an object's mesh, in its file frame (Angstroms)
+  densityBox(object) {
+    const entry = densityMeshes.get(object);
+    if (!entry || entry.state !== "ready" || !entry.visible) return null;
+    const box = new THREE.Box3();
+    const point = new THREE.Vector3();
+    const position = entry.mesh.geometry.attributes.position;
+    entry.root.updateMatrixWorld(true);
+    const toObject = objectRoots.get(object).matrixWorld.clone().invert().multiply(entry.mesh.matrixWorld);
+    for (let i = 0; i < 2 * entry.visible; i++) {
+      box.expandByPoint(point.fromBufferAttribute(position, entry.index.array[i]).applyMatrix4(toObject));
+    }
+    return { min: box.min.toArray(), max: box.max.toArray() };
   },
   addObject,
   removeObject,
@@ -4520,6 +4829,7 @@ function captureView() {
       colors: groupByValue(state.colors),
       opacity: groupByValue(state.opacity),
       hydrogens: rangesOf(state.hydrogens),
+      density: rangesOf(state.density),
       groups: state.groups.map((group) => ({ name: group.name, keys: rangesOf(group.keys) })),
     },
     model: { position: round4(position.toArray()), quaternion: round4(quaternion.toArray()), scale: Number(scale.x.toPrecision(5)) },
@@ -4538,6 +4848,7 @@ function expandState(compact) {
     colors: ungroup(compact.colors),
     opacity: ungroup(compact.opacity),
     hydrogens: keysOf(compact.hydrogens),
+    density: keysOf(compact.density),
     groups: compact.groups.map((group) => ({ name: group.name, keys: keysOf(group.keys) })),
   };
 }
@@ -4964,6 +5275,7 @@ availableReps = repCheckboxes
   .map((checkbox) => checkbox.value)
   .filter((rep) => !staticManifest || staticManifest.reps.includes(rep));
 availableReps.forEach((rep) => shownByRep.set(rep, new Set()));
+setUpDensityControls();
 
 // A link can open a scene: ?molecule=3ptb_trypsin&add=3ptb_benzamidine loads
 // trypsin and adds benzamidine beside it, ready to dock. Unknown names are

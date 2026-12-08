@@ -14,9 +14,13 @@ click-to-measure still works without a server: nearest-atom lookup and the
 distance itself are plain Euclidean math on the same real PyMOL atom
 coordinates `/api/pick` and `/api/distance` use.
 
+The simulated electron density of each molecule is baked as one mesh of
+line segments per contour level (`baked/density/<molecule>__<level>.glb`).
+
 Usage:
     python -m webxr.bake_static [out_dir]              # everything; default out_dir: _site/
     python -m webxr.bake_static --keep _site 101d_dna  # add or redo some molecules, keep the rest
+    python -m webxr.bake_static --density-only _site   # add or redo only the density, keep the rest
 """
 
 import json
@@ -26,7 +30,7 @@ import shutil
 import sys
 import time
 
-from vr_pymol.glb_pack import has_geometry, pack_glb
+from vr_pymol.glb_pack import has_geometry, lines_glb, pack_glb
 from webxr import server
 
 HERE = os.path.dirname(__file__)
@@ -44,12 +48,30 @@ REPS = ["cartoon", "sticks", "ball_and_stick", "spheres", "lines", "ribbon", "su
 
 COLORS = list(server._COLOR_SCHEMES)
 
+DENSITY_LEVELS = list(server.DENSITY_LEVELS)
+
 
 def _slug(rep):
     return rep.replace("+", "-")
 
 
-def _bake_molecule(molecule, baked_dir, reps, colors):
+def _bake_density(molecule, baked_dir, levels):
+    """The simulated density of one molecule, one file per contour level.
+    Needs no VTK, so it is quick: about 2 s per level for hemoglobin."""
+    server.rebuild_scene(molecule, server.DEFAULT_REP, export=False)
+    session = server._get_session()
+    for level in levels:
+        points, segments = server.density_mesh(session, "mol", level)
+        name = f"{molecule}__{level:.1f}.glb"
+        if len(segments) == 0:
+            print(f"density/{name} -- empty, skipped", flush=True)
+            continue
+        with open(os.path.join(baked_dir, "density", name), "wb") as f:
+            f.write(lines_glb(points, segments))
+        print(f"density/{name} ({len(segments)} segments)", flush=True)
+
+
+def _bake_molecule(molecule, baked_dir, reps, colors, density_levels):
     """Every layer and table of one molecule, written into `baked_dir`.
 
     Runs in a process of its own (see `bake`): VTK opens an offscreen
@@ -57,6 +79,7 @@ def _bake_molecule(molecule, baked_dir, reps, colors):
     so after about 300 exports in one process each new window waits about
     45 s in the GPU driver before it opens.
     """
+    _bake_density(molecule, baked_dir, density_levels)
     for rep in reps:
         for color in colors:
             start = time.time()
@@ -109,21 +132,33 @@ def _manifest(baked_dir, reps, colors):
             continue
         hydrogens = len(parts) == 4 and parts[3] == "H"
         files[f"{molecule}|{rep_of_slug[slug]}|{color}{'|H' if hydrogens else ''}"] = f"baked/{name}"
+    density = {}
+    density_dir = os.path.join(baked_dir, "density")
+    for name in sorted(os.listdir(density_dir)) if os.path.isdir(density_dir) else []:
+        molecule, _, level = name[: -len(".glb")].rpartition("__")
+        if name.endswith(".glb") and molecule in molecules:
+            density[f"{molecule}|{level}"] = f"baked/density/{name}"
     return {
         "molecules": molecules,
         "reps": reps,
         "colors": colors,
         "files": files,
+        # "<molecule>|<level in sigma, one decimal>" -> mesh of line segments
+        "density": {"levels": sorted({float(key.rpartition("|")[2]) for key in density}), "files": density},
         "atoms": {m: f"baked/atoms/{m}.json" for m in molecules},
         "hbonds": {m: f"baked/hbonds/{m}.json" for m in molecules},
         "hydrogens": {m: f"baked/hydrogens/{m}.json" for m in molecules},
     }
 
 
-def bake(out_dir, molecules=MOLECULES, reps=REPS, colors=COLORS, keep=False):
+def bake(out_dir, molecules=MOLECULES, reps=REPS, colors=COLORS, keep=False,
+         density_levels=DENSITY_LEVELS, density_only=False):
     """Bake `molecules` into `out_dir`. With `keep`, molecules already baked
     there stay (the page itself is copied afresh), so a bake can be
-    completed or extended without redoing everything."""
+    completed or extended without redoing everything. With `density_only`
+    (which implies `keep`), only the density of `molecules` is baked, into a
+    build that already has their layers and tables."""
+    keep = keep or density_only
     if os.path.exists(out_dir) and not keep:
         shutil.rmtree(out_dir)
     shutil.copytree(server.STATIC_DIR, out_dir, dirs_exist_ok=True)
@@ -135,7 +170,7 @@ def bake(out_dir, molecules=MOLECULES, reps=REPS, colors=COLORS, keep=False):
     with open(index_path, "w") as f:
         f.write(html)
     baked_dir = os.path.join(out_dir, "baked")
-    for folder in ("atoms", "hbonds", "hydrogens"):
+    for folder in ("atoms", "hbonds", "hydrogens", "density"):
         os.makedirs(os.path.join(baked_dir, folder), exist_ok=True)
     # Pages runs Jekyll by default, which skips some paths; nothing here needs it.
     open(os.path.join(out_dir, ".nojekyll"), "w").close()
@@ -147,7 +182,10 @@ def bake(out_dir, molecules=MOLECULES, reps=REPS, colors=COLORS, keep=False):
     for i, molecule in enumerate(molecules, 1):
         print(f"[{i}/{len(molecules)}] {molecule}", flush=True)
         with context.Pool(processes=1) as pool:
-            pool.apply(_bake_molecule, (molecule, baked_dir, reps, colors))
+            if density_only:
+                pool.apply(_bake_density, (molecule, baked_dir, density_levels))
+            else:
+                pool.apply(_bake_molecule, (molecule, baked_dir, reps, colors, density_levels))
 
     manifest = _manifest(baked_dir, reps, colors)
     with open(os.path.join(baked_dir, "manifest.json"), "w") as f:
@@ -158,6 +196,7 @@ def bake(out_dir, molecules=MOLECULES, reps=REPS, colors=COLORS, keep=False):
 if __name__ == "__main__":
     args = sys.argv[1:]
     keep = "--keep" in args
-    args = [a for a in args if a != "--keep"]
+    density_only = "--density-only" in args
+    args = [a for a in args if a not in ("--keep", "--density-only")]
     out = args[0] if args else DEFAULT_OUT
-    bake(out, molecules=args[1:] or MOLECULES, keep=keep)
+    bake(out, molecules=args[1:] or MOLECULES, keep=keep, density_only=density_only)

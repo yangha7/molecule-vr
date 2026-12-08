@@ -18,6 +18,7 @@ Version numbers follow [Semantic Versioning](https://semver.org). While the majo
 - A phone view for cardboard viewers: side-by-side stereo turned by the motion sensors, with gaze buttons to turn, zoom and return to the shared view.
 - "Enter VR" chooses by device: WebXR on a headset, the phone view on any phone. A student link on a phone shows only the molecule, "back to the shared view" and "Enter VR".
 - The atom table carries B-factor, occupancy, HETATM flag and alternate location.
+- Electron density, simulated from the model by PyMOL (`map_new`, then `isomesh`), drawn as a mesh of lines around the selection or around everything, at 1.0, 1.5, 2.0 or 3.0σ. `/api/density` serves it; the static build bakes one file per molecule and level, and `bake_static --density-only` adds it to an existing build.
 
 ### Fixed
 - A molecule held in one hand trailed the hand by one frame (11 to 14 ms on a Quest): the controller's pose was read before three.js had updated it for the frame. Two-hand scaling had the same delay.

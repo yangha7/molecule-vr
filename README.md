@@ -73,11 +73,11 @@ The menu is a board that floats below the molecule in VR and is a pop-out panel 
 | Row | Buttons |
 | --- | --- |
 | top right | undo, redo |
-| show | one button per representation, "H atoms", "h-bonds" |
+| show | one button per representation, "H atoms", "h-bonds", "density" |
 | hide | the same, plus "everything" |
 | select and tool (one row) | select: all, invert, none. tool: select, distance, angle, dihedral, clear measurements |
 | colour | coloring schemes (element, chain, rainbow, secondary structure, B-factor); nine solid colors; reset |
-| opacity | 100%, 75%, 50%, 25% |
+| opacity | 100%, 75%, 50%, 25%; then "density at": the contour level of the density, 1.0σ, 1.5σ, 2.0σ, 3.0σ |
 | groups | save, rename, delete; one button per saved group |
 | objects | `<` and `>` choose a molecule, "add" loads it beside what is loaded; one "remove" button per added molecule |
 | hands | (two or more molecules) together, 1 + 2, swap 1/2, contacts, start pose, crystal pose |
@@ -155,6 +155,12 @@ The pair is drawn with its polar hydrogens and three dashed hydrogen bonds: N1�
 - Hydrogen bonds are the result of PyMOL's "find polar contacts" (`cmd.distance` with `mode=2`), with waters excluded. Each is drawn as a dashed line, from the hydrogen to the acceptor when the donor's hydrogens are shown and between the two heavy atoms otherwise.
 - Only bonds within one molecule are taken from PyMOL, since PyMOL finds them where the molecules are in their files and the page moves molecules. Between the two molecules being docked, the page's own polar contacts take their place.
 
+**Electron density (simulated)**
+- "density" draws an electron density map as a mesh of lines, as PyMOL's `isomesh` does, around the selected residues or around everything. A piece of mesh belongs to the residue of the atom nearest to it, so showing the density of a binding site shows the mesh around those residues only, as `carve` does in PyMOL.
+- The map is not experimental. PyMOL calculates it from the model (`map_new`, Gaussian atoms with their B-factors, at 2.0 Å resolution on a 0.7 Å grid), so it shows what the density of a perfect model would look like, and it fits every atom. Atoms whose file gives no B-factor are given 20 Å² for the map.
+- The contour level is one setting for the whole scene: 1.0, 1.5, 2.0 or 3.0σ, where σ is the standard deviation of the map over the box around the molecule.
+- The mesh moves with its molecule, is ignored by the pointer, and is covered by undo and by shared links.
+
 **Measurement**
 - Distance (two atoms, in Å), angle (three atoms, in degrees) and dihedral (four atoms, in degrees, International Union of Pure and Applied Chemistry sign convention).
 - Values agree with PyMOL's `get_distance`, `get_angle` and `get_dihedral` to within 0.002 in the test suite.
@@ -162,7 +168,7 @@ The pair is drawn with its polar hydrogens and three dashed hydrogen bonds: N1�
 - While a measuring tool is active, the atom under the controller's ray is highlighted before it is picked. Only atoms of residues that are drawn can be picked; a residue shown only as cartoon offers its Cα.
 
 **Undo and redo**
-- Cover the selection, shown representations, coloring, opacity, hydrogens, hydrogen bonds, groups, measurements, and where each molecule has been moved.
+- Cover the selection, shown representations, coloring, opacity, hydrogens, hydrogen bonds, density and its contour level, groups, measurements, and where each molecule has been moved.
 - One button press, trigger pull, sweep or grip release is one step.
 - Do not cover the view (grab of the whole scene, zoom) or the set of loaded molecules; loading or removing a molecule starts a new history.
 
@@ -180,9 +186,11 @@ PyMOL runs without a window and writes each representation as a Virtual Reality 
 
 Each representation, under each coloring scheme, is a separate **layer**. The browser assigns every triangle of a layer to a residue, using the atom table, and draws only the triangles of the residues that are shown in that representation, colored by that scheme. This is what allows representations, schemes, paint and opacity to differ between residues without asking PyMOL for a new export, and therefore in the hosted build.
 
-Computed by PyMOL: the shape and size of every representation, all scheme colors, the positions of added hydrogens, and the hydrogen-bond list.
+Computed by PyMOL: the shape and size of every representation, all scheme colors, the positions of added hydrogens, the hydrogen-bond list, and the density map and its contours.
 
-Computed in the browser: which triangles belong to which residue, per-residue visibility, paint, opacity, smooth-shading normals, selection markers, measurement values and labels, and hydrogen-bond dashes.
+The density takes a shorter route. PyMOL's VRML2 export writes each piece of the mesh as a cylinder with a sphere at each end, which as triangles would be millions for a large protein. The server reads the two end points of every cylinder from the file and sends them as line segments, which a headset draws easily: hemoglobin at 1.0σ is 264,000 segments in a 4 MB file, contoured and converted in about 2 s.
+
+Computed in the browser: which triangles and mesh segments belong to which residue, per-residue visibility, paint, opacity, smooth-shading normals, selection markers, measurement values and labels, and hydrogen-bond dashes.
 
 ## Data and interfaces
 
@@ -213,22 +221,25 @@ The last four are the two halves of PDB entries 3PTB and 101D, waters removed, m
 | `GET /api/layer?rep=&color=&h=&object=` | glTF of one representation under one coloring scheme; `h=1` returns only the added hydrogens; `object` limits it to one loaded object (the page asks per object). Status 404 when PyMOL draws nothing for that representation, or for an unknown object |
 | `GET /api/atoms` | Atom table: `object`, `index`, `name`, `resn`, `resi`, `chain`, `element`, `coord` (`[x, y, z]` in Å, three decimals), and for writing PDB files `b`, `q` (occupancy), `het` (1 for a HETATM record) and `alt`. Added hydrogens are not included |
 | `GET /api/hydrogens` | Added hydrogens, in the same format plus `parent`, the `index` of the bonded N or O |
+| `GET /api/density?object=&level=` | Binary glTF (`.glb`) of the simulated density of one object as line segments, contoured at `level` σ (0.2 to 10, default 1.0), in the object's file frame, in Å. Status 404 for an unknown object or when nothing reaches that level |
 | `GET /api/hbonds` | Rows `[object_a, index_a, object_b, index_b, hydrogen]`. `a` and `b` are the heavy atoms; where PyMOL reported the bond through a hydrogen, `a` is the donor and `hydrogen` is that hydrogen's `index`, otherwise `hydrogen` is null |
 | `GET`, `POST /api/objects`, `DELETE /api/objects/<name>` | List, add or remove additional objects. An added object keeps its file's coordinates; the page places it |
 | `GET /api/pick`, `GET /api/distance` | Nearest atom to a point, and the distance between two atoms. Retained for other clients; the page no longer calls them |
 
-**Static build files.** `baked/manifest.json` lists the molecules, representations and schemes, and maps `"<molecule>|<rep>|<scheme>"`, with a `|H` suffix for hydrogen layers, to a binary glTF (`.glb`) file with positions quantized to 16-bit integers. `baked/atoms/`, `baked/hydrogens/` and `baked/hbonds/` hold one JSON file per molecule in the formats above.
+**Static build files.** `baked/manifest.json` lists the molecules, representations and schemes, and maps `"<molecule>|<rep>|<scheme>"`, with a `|H` suffix for hydrogen layers, to a binary glTF (`.glb`) file with positions quantized to 16-bit integers. `baked/atoms/`, `baked/hydrogens/` and `baked/hbonds/` hold one JSON file per molecule in the formats above. `manifest.json` also lists, under `density`, the contour levels and one `.glb` file of line segments per molecule and level (`baked/density/<molecule>__<level>.glb`).
 
 ## Static build
 
-PyMOL cannot run in a browser, so the hosted build is produced ahead of time. `webxr/bake_static.py` exports every bundled molecule in seven representations (cartoon, sticks, ball and stick, spheres, lines, ribbon, surface) under the five coloring schemes, together with the hydrogen layers and the per-molecule tables. 
+PyMOL cannot run in a browser, so the hosted build is produced ahead of time. `webxr/bake_static.py` exports every bundled molecule in seven representations (cartoon, sticks, ball and stick, spheres, lines, ribbon, surface) under the five coloring schemes, together with the hydrogen layers, the per-molecule tables, and the simulated density at four contour levels. 
 
 ```bash
 python -m webxr.bake_static     # writes _site/
 ./webxr/publish_pages.sh        # replaces the gh-pages branch of the origin remote with _site/
 ```
 
-Each molecule is baked in a process of its own: VTK opens an offscreen OpenGL window for every export, and macOS does not fully release them, so in one long-running process each export began to stall for about 45 s after some 300 of them. `python -m webxr.bake_static --keep _site <molecule> ...` bakes some molecules into an existing build without redoing the rest. The current build is 12 molecules, 590 layer files and 800 MB.
+`python -m webxr.bake_static --density-only _site` adds or redoes only the density in an existing build, which takes under a minute for the 12 molecules.
+
+Each molecule is baked in a process of its own: VTK opens an offscreen OpenGL window for every export, and macOS does not fully release them, so in one long-running process each export began to stall for about 45 s after some 300 of them. `python -m webxr.bake_static --keep _site <molecule> ...` bakes some molecules into an existing build without redoing the rest. The current build is 12 molecules, 590 layer files and 48 density files, 830 MB in all.
 
 A bake followed by an upload has taken under 10 min on the development machine. The script replaces the `gh-pages` branch with a single commit each time, because the baked files are large and can be regenerated.
 
@@ -243,7 +254,7 @@ python -m pytest -q
 Expected output, with a run time of about 3 min on the development machine:
 
 ```
-111 passed in 182.75s (0:03:02)
+116 passed in 188.98s (0:03:08)
 ```
 
 The tests use pymol-open-source itself, without mocks, and drive the page in headless Chromium through Playwright. VR input is exercised in two ways: by calling the page's controller handlers directly, and, in `tests/test_static_site.py`, through Meta's Immersive Web Emulation Runtime, which presents an emulated Quest 3 to the page. That test downloads the emulator from esm.sh and therefore needs network access.
@@ -269,6 +280,9 @@ The tests use pymol-open-source itself, without mocks, and drive the page in hea
 - **Rotatable hydrogens.** PyMOL places the hydrogens of hydroxyl groups (serine, threonine, tyrosine) in a generic orientation, not toward a hydrogen-bond partner. Backbone and nucleobase N–H hydrogens are determined by geometry and are not affected.
 - **Waters.** They receive no hydrogens and are excluded from the hydrogen-bond list.
 - **Hydrogen-bond counts.** They are PyMOL's polar contacts and include weak ones: some G–C pairs show a fourth contact, and the longest hydrogen-to-acceptor distance in crambin is 2.78 Å.
+- **Density is simulated.** The map is calculated from the model, not from diffraction data, so it cannot show what a real map shows: disorder, missing or wrongly placed atoms, or difference density. Maps read from files are not supported yet.
+- **Density line width.** Browsers draw lines one pixel wide whatever the zoom, so the mesh looks finer in a headset than in PyMOL.
+- **Density levels in the hosted build.** Only the four baked levels are available there; the live server's endpoint accepts any level, but the page offers the same four.
 - **Opacity.** See-through triangles are not depth sorted, so overlapping see-through surfaces can look uneven from some directions.
 - **Sphere outlines.** Atoms are exported as triangle meshes. They are shaded smooth, but the outline of a sphere is a polygon and can be seen as such at close range.
 - **Labels.** PyMOL's atom and residue labels are not written by its VRML2 export and are not available.
