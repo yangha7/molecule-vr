@@ -8,7 +8,7 @@ The viewer runs on WebXR, the browser interface to VR devices, so the headset ne
 
 A build that needs no installation is published with GitHub Pages:
 
-- This fork: <https://yangha7.github.io/vrpymol-python/>
+- This fork: <https://yangha7.github.io/molecule-vr/>
 - Upstream: <https://anpigzhao-jpg.github.io/vrpymol-python/> (as of 2026-11-12 this serves an earlier version without selection, the menu, or the tools described below)
 
 Open the address in the Meta Quest Browser and choose "Enter VR", or open it in a desktop browser. The hosted build offers eight bundled structures and seven representations; see [Static build](#static-build) for what it omits.
@@ -101,7 +101,7 @@ A second molecule can be loaded and moved against the first, one molecule in eac
 
 Where both molecules are halves of one PDB entry (the fixtures named `<entry>_<part>`), the readout adds the root-mean-square deviation (RMSD) of the smaller one from its crystal position relative to the other, and "crystal pose" shows that position. For benzamidine in trypsin (`3ptb_trypsin`, `3ptb_benzamidine`), the crystal pose gives six polar contacts, among them the salt bridge from the amidine N1 and N2 to Asp189 OD1 (2.92 Å) and OD2 (2.87 Å).
 
-A link can open a docking example ready to go: add `?molecule=<first>&add=<second>` to the address, for example `https://yangha7.github.io/vrpymol-python/?molecule=3ptb_trypsin&add=3ptb_benzamidine` or `?molecule=101d_dna&add=101d_netropsin`. `add` takes several molecules, separated by commas.
+A link can open a docking example ready to go: add `?molecule=<first>&add=<second>` to the address, for example `https://yangha7.github.io/molecule-vr/?molecule=3ptb_trypsin&add=3ptb_benzamidine` or `?molecule=101d_dna&add=101d_netropsin`. `add` takes several molecules, separated by commas.
 
 On desktop, Shift+drag on a molecule moves it in the plane of the screen and Shift+Alt+drag turns it; the side panel's "docking" section offers the same choices as the menu.
 
